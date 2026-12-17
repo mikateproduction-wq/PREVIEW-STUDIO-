@@ -83,6 +83,10 @@ const CSS_CANDIDATES = [
 const SKIPPED_DEPENDENCIES = new Set([
   'react', 'react-dom', 'react-native', 'react-native-web', 'next', 'vite',
   'typescript', 'tailwindcss', 'postcss', 'autoprefixer',
+  // Librairies UI Expo / React Native remplacées par des mocks web (voir VIRTUAL_MODULES).
+  'react-native-safe-area-context', 'react-native-screens', 'react-native-reanimated',
+  'react-native-svg', 'expo-linear-gradient', 'expo-blur', 'expo-haptics', 'expo-status-bar',
+  'expo-constants', '@expo/vector-icons', 'lucide-react-native',
 ]);
 
 const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler)$)/;
@@ -227,6 +231,151 @@ export const Tabs = Object.assign(Passthrough, { Screen });
 export const Slot = Passthrough;
 export default router;
 `;
+
+const ICON_MODULE_HEADER = `import React from 'react';
+
+function makeIcon(name) {
+  return function Icon(props) {
+    const size = props && props.size ? props.size : 16;
+    const color = props && props.color ? props.color : 'currentColor';
+    return React.createElement(
+      'span',
+      {
+        'aria-label': name,
+        style: {
+          display: 'inline-block',
+          width: size,
+          height: size,
+          lineHeight: size + 'px',
+          fontSize: Math.round(size * 0.7),
+          color: color,
+          textAlign: 'center',
+        },
+      },
+      name.charAt(0),
+    );
+  };
+}
+`;
+
+const VIRTUAL_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/** Génère un module d'icônes avec un export nommé par icône réellement importée. */
+function buildIconModule(names) {
+  const exportLines = names
+    .filter((name) => VIRTUAL_IDENTIFIER.test(name))
+    .map((name) => `export const ${name} = makeIcon('${name}');`)
+    .join('\n');
+  return `${ICON_MODULE_HEADER}\n${exportLines}\nexport default makeIcon('Icon');\n`;
+}
+
+const SAFE_AREA_MOCK = `import React from 'react';
+import { View } from 'react-native-web';
+
+const insets = { top: 0, bottom: 0, left: 0, right: 0 };
+const frame = { x: 0, y: 0, width: 390, height: 844 };
+
+export const SafeAreaInsetsContext = React.createContext(insets);
+export const SafeAreaFrameContext = React.createContext(frame);
+export const initialWindowMetrics = { insets: insets, frame: frame };
+
+export function SafeAreaProvider(props) {
+  return React.createElement(React.Fragment, null, props.children);
+}
+
+export function SafeAreaView(props) {
+  return React.createElement(View, props, props.children);
+}
+
+export function useSafeAreaInsets() {
+  return insets;
+}
+
+export function useSafeAreaFrame() {
+  return frame;
+}
+
+export default SafeAreaProvider;
+`;
+
+const LINEAR_GRADIENT_MOCK = `import React from 'react';
+
+function flatten(style) {
+  return [].concat(style || []).reduce(function (acc, item) {
+    return Object.assign(acc, item || {});
+  }, {});
+}
+
+export function LinearGradient(props) {
+  const colors = props.colors || [];
+  const background = colors.length ? 'linear-gradient(to bottom, ' + colors.join(', ') + ')' : 'transparent';
+  const style = Object.assign({ background: background }, flatten(props.style));
+  return React.createElement('div', { style: style }, props.children);
+}
+
+export default LinearGradient;
+`;
+
+const STATUS_BAR_MOCK = `export function StatusBar() {
+  return null;
+}
+
+export default StatusBar;
+`;
+
+const HAPTICS_MOCK = `export const ImpactFeedbackStyle = { Light: 'light', Medium: 'medium', Heavy: 'heavy', Rigid: 'rigid', Soft: 'soft' };
+export const NotificationFeedbackType = { Success: 'success', Warning: 'warning', Error: 'error' };
+export async function impactAsync() {}
+export async function notificationAsync() {}
+export async function selectionAsync() {}
+`;
+
+/** Modules natifs remplacés par des mocks web. Chaque import est réécrit vers le fichier mock. */
+const VIRTUAL_MODULES = [
+  { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
+  { pattern: 'react-native-safe-area-context', file: '__safe_area.js', build: () => SAFE_AREA_MOCK },
+  { pattern: 'expo-linear-gradient', file: '__linear_gradient.js', build: () => LINEAR_GRADIENT_MOCK },
+  { pattern: 'expo-status-bar', file: '__status_bar.js', build: () => STATUS_BAR_MOCK },
+  { pattern: 'expo-haptics', file: '__haptics.js', build: () => HAPTICS_MOCK },
+  { pattern: '@expo/vector-icons', file: '__vector_icons.js', build: buildIconModule },
+  { pattern: 'lucide-react-native', file: '__lucide_icons.js', build: buildIconModule },
+];
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Capture le specifier exact (avec sous-chemin éventuel) d'un module mocké.
+const VIRTUAL_IMPORT_PATTERN = new RegExp(
+  `(['"])(${VIRTUAL_MODULES.map((module) => escapeRegex(module.pattern)).join('|')})(?:/[^'"]*)?\\1`,
+  'g',
+);
+
+function usesModule(rawFiles, pattern) {
+  const specifier = new RegExp(`(['"])${escapeRegex(pattern)}(?:/[^'"]*)?\\1`);
+  return Object.entries(rawFiles).some(
+    ([path, code]) => /\.(jsx?|tsx?)$/.test(path) && specifier.test(code),
+  );
+}
+
+/** Liste les noms importés explicitement depuis un module mocké (import { A, B } from ...). */
+function collectNamedImports(rawFiles, pattern) {
+  const names = new Set();
+  const statement = new RegExp(
+    `import\\s*(?:type\\s+)?\\{([^}]*)\\}\\s*from\\s*(['"])${escapeRegex(pattern)}(?:/[^'"]*)?\\2`,
+    'g',
+  );
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (!/\.(jsx?|tsx?)$/.test(path)) continue;
+    for (const match of code.matchAll(statement)) {
+      for (const part of match[1].split(',')) {
+        const name = part.trim().split(/\s+as\s+/)[0];
+        if (VIRTUAL_IDENTIFIER.test(name)) names.add(name);
+      }
+    }
+  }
+  return [...names];
+}
 
 /**
  * Trouve l'écran d'accueil Expo Router :
@@ -443,9 +592,13 @@ function relativeToRoot(filePath, target) {
 }
 
 function rewriteSource(code, isExpo, filePath) {
+  // Imports des modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
   let output = code.replace(
-    /(['"])expo-router\1/g,
-    (_, quote) => `${quote}${relativeToRoot(filePath, EXPO_ROUTER_MOCK_FILE)}${quote}`,
+    VIRTUAL_IMPORT_PATTERN,
+    (_, quote, specifier) => {
+      const target = VIRTUAL_MODULES.find((module) => module.pattern === specifier).file;
+      return `${quote}${relativeToRoot(filePath, target)}${quote}`;
+    },
   );
   if (isExpo) {
     output = output.replace(/(['"])react-native\1/g, '$1react-native-web$1');
@@ -483,9 +636,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   );
   const isExpo = Boolean(detected.expo || detected['react-native'] || usesReactNative);
   const isNext = Boolean(detected.next);
-  const usesExpoRouter = Object.entries(rawFiles).some(
-    ([path, code]) => /\.(jsx?|tsx?)$/.test(path) && /(['"])expo-router\1/.test(code),
-  );
+  const usedVirtual = VIRTUAL_MODULES.filter((virtualModule) => usesModule(rawFiles, virtualModule.pattern));
   const isExpoRouter =
     Boolean(detected['expo-router']) || Object.keys(rawFiles).some((path) => /^app\/(.*\/)?_layout\.[jt]sx?$/.test(path));
   const hasTailwind = Boolean(detected.tailwindcss);
@@ -513,7 +664,8 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
     if (typeof version !== 'string' || UNSUPPORTED_VERSION_PATTERN.test(version)) continue;
     dependencies[name] = version;
   }
-  if (isExpo) dependencies['react-native-web'] = '0.19.13';
+  // react-native-web est requis dès que l'app est Expo/RN ou utilise un mock qui s'appuie dessus.
+  if (isExpo || usedVirtual.length > 0) dependencies['react-native-web'] = '0.19.13';
   if (skipped.length > 0) {
     warnings.push(`Dépendances non compatibles avec le web ignorées : ${skipped.join(', ')}.`);
   }
@@ -551,8 +703,9 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
     if (path === 'package.json') continue;
     sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo, path), envVars) };
   }
-  if (usesExpoRouter) {
-    sandpackFiles[`/${EXPO_ROUTER_MOCK_FILE}`] = { code: EXPO_ROUTER_MOCK };
+  for (const virtualModule of usedVirtual) {
+    const names = collectNamedImports(rawFiles, virtualModule.pattern);
+    sandpackFiles[`/${virtualModule.file}`] = { code: virtualModule.build(names) };
   }
 
   // Variables d'environnement : fichier .env virtuel + shim process.env importé en premier.
