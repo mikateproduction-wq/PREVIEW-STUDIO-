@@ -184,6 +184,75 @@ function injectEnv(code, envVars) {
   return output;
 }
 
+const EXPO_ROUTER_MOCK_FILE = '__expo_router.js';
+
+// Mock léger d'expo-router : évite les erreurs de compilation Sandpack sur les écrans Expo Router.
+// La navigation est simulée (aucune route réelle), ce qui suffit pour prévisualiser l'interface.
+const EXPO_ROUTER_MOCK = `import React from 'react';
+
+const noop = () => {};
+const router = {
+  push: noop,
+  replace: noop,
+  back: noop,
+  navigate: noop,
+  setParams: noop,
+  dismiss: noop,
+  dismissAll: noop,
+  canGoBack: () => false,
+};
+
+export const useRouter = () => router;
+export const useLocalSearchParams = () => ({});
+export const useGlobalSearchParams = () => ({});
+export const useSegments = () => [];
+export const usePathname = () => '/';
+export const useNavigation = () => ({ setOptions: noop, addListener: () => noop, navigate: noop, goBack: noop });
+export const useFocusEffect = (effect) =>
+  React.useEffect(() => {
+    const cleanup = effect();
+    return typeof cleanup === 'function' ? cleanup : undefined;
+  }, []);
+export const Link = ({ href, children, ...props }) =>
+  React.createElement(
+    'a',
+    { href: typeof href === 'string' ? href : '#', onClick: (event) => event.preventDefault(), ...props },
+    children,
+  );
+export const Redirect = () => null;
+const Passthrough = ({ children }) => React.createElement(React.Fragment, null, children);
+const Screen = () => null;
+export const Stack = Object.assign(Passthrough, { Screen });
+export const Tabs = Object.assign(Passthrough, { Screen });
+export const Slot = Passthrough;
+export default router;
+`;
+
+/**
+ * Trouve l'écran d'accueil Expo Router :
+ * app/index.* d'abord, puis app/(tabs)/index.* ou app/(app)/index.*, puis tout écran .tsx/.jsx hors _layout et +not-found.
+ */
+function findRouterEntry(rawFiles) {
+  const paths = Object.keys(rawFiles);
+  const direct = ROUTER_INDEX_CANDIDATES.find((path) => rawFiles[path] !== undefined);
+  if (direct) return direct;
+
+  const groupRank = (path) => {
+    const group = path.split('/')[1];
+    if (group === '(tabs)') return 0;
+    if (group === '(app)') return 1;
+    return 2;
+  };
+  const grouped = paths
+    .filter((path) => /^app\/\([^)]+\)\/index\.(tsx?|jsx?)$/.test(path))
+    .sort((a, b) => groupRank(a) - groupRank(b) || a.localeCompare(b));
+  if (grouped.length > 0) return grouped[0];
+
+  return paths
+    .filter((path) => /^app\/.+\.(tsx|jsx)$/.test(path) && !/(^|\/)(_layout|\+not-found)\.[jt]sx?$/.test(path))
+    .sort((a, b) => a.localeCompare(b))[0];
+}
+
 function filePriority(path) {
   const rule = PRIORITY_RULES.find(([, pattern]) => pattern.test(path));
   return rule ? rule[0] : 4;
@@ -367,8 +436,17 @@ async function importFromGithub(input, onStatus) {
  * Construction du projet Sandpack
  * ========================================================================== */
 
-function rewriteSource(code, isExpo) {
-  let output = code;
+/** Chemin relatif depuis un fichier source vers un fichier situé à la racine du projet. */
+function relativeToRoot(filePath, target) {
+  const depth = filePath.split('/').length - 1;
+  return depth > 0 ? `${'../'.repeat(depth)}${target}` : `./${target}`;
+}
+
+function rewriteSource(code, isExpo, filePath) {
+  let output = code.replace(
+    /(['"])expo-router\1/g,
+    (_, quote) => `${quote}${relativeToRoot(filePath, EXPO_ROUTER_MOCK_FILE)}${quote}`,
+  );
   if (isExpo) {
     output = output.replace(/(['"])react-native\1/g, '$1react-native-web$1');
   }
@@ -405,7 +483,11 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   );
   const isExpo = Boolean(detected.expo || detected['react-native'] || usesReactNative);
   const isNext = Boolean(detected.next);
-  const isExpoRouter = Boolean(detected['expo-router']);
+  const usesExpoRouter = Object.entries(rawFiles).some(
+    ([path, code]) => /\.(jsx?|tsx?)$/.test(path) && /(['"])expo-router\1/.test(code),
+  );
+  const isExpoRouter =
+    Boolean(detected['expo-router']) || Object.keys(rawFiles).some((path) => /^app\/(.*\/)?_layout\.[jt]sx?$/.test(path));
   const hasTailwind = Boolean(detected.tailwindcss);
   const hasTs = Object.keys(rawFiles).some((path) => /\.tsx?$/.test(path));
 
@@ -438,7 +520,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
 
   const entryPath =
     ENTRY_CANDIDATES.find((path) => rawFiles[path] !== undefined) ??
-    (isExpoRouter ? ROUTER_INDEX_CANDIDATES.find((path) => rawFiles[path] !== undefined) : undefined);
+    (isExpoRouter ? findRouterEntry(rawFiles) : undefined);
   const mainPath = MAIN_CANDIDATES.find((path) => rawFiles[path] !== undefined);
 
   if (isExpoRouter && !entryPath) {
@@ -449,7 +531,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   }
   if (isExpoRouter && entryPath.startsWith('app/')) {
     warnings.push(
-      `Expo Router : aperçu de ${entryPath} sans navigation (expo-router n'est pas supporté dans l'aperçu web).`,
+      `Expo Router : aperçu de ${entryPath} avec un mock léger d'expo-router (navigation simulée, routes non chargées).`,
     );
   }
 
@@ -467,7 +549,10 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   const sandpackFiles = {};
   for (const [path, code] of Object.entries(rawFiles)) {
     if (path === 'package.json') continue;
-    sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo), envVars) };
+    sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo, path), envVars) };
+  }
+  if (usesExpoRouter) {
+    sandpackFiles[`/${EXPO_ROUTER_MOCK_FILE}`] = { code: EXPO_ROUTER_MOCK };
   }
 
   // Variables d'environnement : fichier .env virtuel + shim process.env importé en premier.
