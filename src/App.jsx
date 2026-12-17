@@ -1,0 +1,972 @@
+import React, { useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
+import {
+  SandpackProvider,
+  SandpackPreview,
+  SandpackConsole,
+  SandpackFileExplorer,
+  SandpackCodeEditor,
+} from '@codesandbox/sandpack-react';
+import {
+  Github,
+  Upload,
+  Smartphone,
+  Tablet,
+  Monitor,
+  PanelLeft,
+  Code2,
+  Eye,
+  Loader2,
+  AlertTriangle,
+  CheckCircle2,
+  X,
+  FileArchive,
+  Rocket,
+  Terminal,
+  Link2,
+  KeyRound,
+  Trash2,
+} from 'lucide-react';
+
+/* ============================================================================
+ * Constantes
+ * ========================================================================== */
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_FILES = 400;
+const FETCH_CONCURRENCY = 8;
+
+const IGNORED_SEGMENTS = new Set([
+  'node_modules', '.git', '.expo', 'dist', 'build', '.next', 'coverage',
+  '.turbo', '.vercel', '.cache', '__MACOSX',
+]);
+
+const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|tailwind\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
+
+const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt|svg)$/i;
+
+const ENTRY_CANDIDATES = [
+  'src/App.tsx', 'src/App.jsx', 'src/App.ts', 'src/App.js',
+  'App.tsx', 'App.jsx', 'App.ts', 'App.js',
+  'src/app/page.tsx', 'src/app/page.jsx', 'app/page.tsx', 'app/page.jsx',
+];
+
+const MAIN_CANDIDATES = [
+  'src/main.tsx', 'src/main.jsx', 'src/main.js',
+  'src/index.tsx', 'src/index.jsx', 'src/index.js',
+  'index.tsx', 'index.jsx', 'index.js',
+];
+
+const ROOT_INDEX_FILES = ['index.js', 'index.jsx', 'index.ts', 'index.tsx'];
+
+const CSS_CANDIDATES = [
+  'src/index.css', 'src/globals.css', 'src/styles.css',
+  'styles/globals.css', 'app/globals.css', 'src/app/globals.css', 'index.css',
+];
+
+const SKIPPED_DEPENDENCIES = new Set([
+  'react', 'react-dom', 'react-native', 'react-native-web', 'next', 'vite',
+  'typescript', 'tailwindcss', 'postcss', 'autoprefixer',
+]);
+
+const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler)$)/;
+
+const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
+
+const DEVICES = {
+  mobile: { label: 'Mobile · iPhone 390×844', icon: Smartphone },
+  tablet: { label: 'Tablette · 820×1180', icon: Tablet },
+  desktop: { label: 'Desktop plein écran', icon: Monitor },
+};
+
+const ENV_STORAGE_KEY = 'preview-studio:env';
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/* ============================================================================
+ * Erreurs
+ * ========================================================================== */
+
+class ImportError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'ImportError';
+    this.code = code;
+  }
+}
+
+/* ============================================================================
+ * Filtrage et utilitaires
+ * ========================================================================== */
+
+function isIgnoredPath(path) {
+  if (path.split('/').some((segment) => IGNORED_SEGMENTS.has(segment))) return true;
+  if (IGNORED_FILE_PATTERN.test(path)) return true;
+  // Seuls les fichiers texte sont conservés : images, vidéos, polices et binaires sont ignorés.
+  return !TEXT_FILE_PATTERN.test(path);
+}
+
+/**
+ * Analyse un bloc de type .env (KEY=VALUE, commentaires "#", préfixe "export" toléré).
+ * Retourne les variables valides et la liste des lignes rejetées.
+ */
+function parseEnvText(text) {
+  const vars = {};
+  const errors = [];
+  text.split(/\r?\n/).forEach((rawLine, index) => {
+    const line = rawLine.trim().replace(/^export\s+/, '');
+    if (!line || line.startsWith('#')) return;
+    const separator = line.indexOf('=');
+    if (separator <= 0) {
+      errors.push(`Ligne ${index + 1} ignorée : format attendu KEY=VALUE`);
+      return;
+    }
+    const key = line.slice(0, separator).trim();
+    let value = line.slice(separator + 1).trim();
+    if (!ENV_KEY_PATTERN.test(key)) {
+      errors.push(`Ligne ${index + 1} ignorée : nom de variable invalide (« ${key} »)`);
+      return;
+    }
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    vars[key] = value;
+  });
+  return { vars, errors };
+}
+
+function loadStoredEnv() {
+  try {
+    return window.localStorage.getItem(ENV_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function saveStoredEnv(text) {
+  try {
+    if (text.trim()) window.localStorage.setItem(ENV_STORAGE_KEY, text);
+    else window.localStorage.removeItem(ENV_STORAGE_KEY);
+  } catch {
+    // Stockage indisponible (mode privé, quota) : les variables restent actives pour la session.
+  }
+}
+
+/**
+ * Remplace les accès process.env.X et import.meta.env.X par leur valeur littérale.
+ * Les valeurs sont sérialisées en JSON pour rester sûres dans le code généré.
+ */
+function injectEnv(code, envVars) {
+  let output = code;
+  for (const [key, value] of Object.entries(envVars)) {
+    const literal = JSON.stringify(value);
+    output = output.split(`process.env.${key}`).join(literal);
+    output = output.split(`import.meta.env.${key}`).join(literal);
+  }
+  return output;
+}
+
+function stripExtension(path) {
+  return path.replace(/\.(jsx?|tsx?)$/, '');
+}
+
+function detectZipRoot(names) {
+  const first = names[0].split('/')[0];
+  return names.every((name) => name.startsWith(`${first}/`)) ? `${first}/` : '';
+}
+
+function parseGithubUrl(input) {
+  const match = input
+    .trim()
+    .match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i);
+  return match ? { owner: match[1], repo: match[2] } : null;
+}
+
+async function githubJson(url) {
+  const response = await fetch(url, { headers: { Accept: 'application/vnd.github+json' } });
+  if (response.status === 404) throw new ImportError('NOT_FOUND', 'Ressource introuvable.');
+  if (
+    response.status === 429 ||
+    (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0')
+  ) {
+    throw new ImportError(
+      'RATE_LIMIT',
+      "Limite de l'API GitHub atteinte (60 requêtes/heure sans authentification). Utilisez l'import ZIP à la place.",
+    );
+  }
+  if (!response.ok) throw new ImportError('HTTP', `Erreur GitHub (HTTP ${response.status}).`);
+  return response.json();
+}
+
+/* ============================================================================
+ * Imports : ZIP et GitHub
+ * ========================================================================== */
+
+async function importFromGithub(input, onStatus) {
+  const parsed = parseGithubUrl(input);
+  if (!parsed) {
+    throw new ImportError('INVALID_URL', 'URL invalide. Format attendu : https://github.com/utilisateur/depot');
+  }
+  const { owner, repo } = parsed;
+
+  let tree = null;
+  let branch = null;
+  for (const candidate of ['main', 'master']) {
+    onStatus(`Lecture de l'arborescence (${candidate})…`);
+    try {
+      tree = await githubJson(`https://api.github.com/repos/${owner}/${repo}/git/trees/${candidate}?recursive=1`);
+      branch = candidate;
+      break;
+    } catch (err) {
+      if (err.code !== 'NOT_FOUND') throw err;
+    }
+  }
+
+  if (!tree) {
+    throw new ImportError(
+      'NOT_FOUND',
+      'Dépôt introuvable ou privé. Seuls les dépôts publics sont accessibles sans authentification.',
+    );
+  }
+
+  const candidates = tree.tree
+    .filter((node) => node.type === 'blob' && !isIgnoredPath(node.path) && (node.size ?? 0) <= MAX_FILE_BYTES)
+    .slice(0, MAX_FILES);
+
+  if (candidates.length === 0) {
+    throw new ImportError('NO_FILES', 'Aucun fichier de code exploitable dans ce dépôt.');
+  }
+
+  const files = {};
+  let processed = 0;
+
+  for (let i = 0; i < candidates.length; i += FETCH_CONCURRENCY) {
+    await Promise.all(
+      candidates.slice(i, i + FETCH_CONCURRENCY).map(async (node) => {
+        try {
+          const encodedPath = node.path.split('/').map(encodeURIComponent).join('/');
+          const response = await fetch(
+            `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${encodedPath}`,
+          );
+          if (response.ok) files[node.path] = await response.text();
+        } catch {
+          // Une erreur réseau ponctuelle sur un fichier ne doit pas bloquer tout l'import.
+        } finally {
+          processed += 1;
+          onStatus(`Téléchargement des fichiers ${processed}/${candidates.length}…`);
+        }
+      }),
+    );
+  }
+
+  return { files, label: `${owner}/${repo}`, truncated: Boolean(tree.truncated) };
+}
+
+/* ============================================================================
+ * Construction du projet Sandpack
+ * ========================================================================== */
+
+function rewriteSource(code, isExpo) {
+  let output = code;
+  if (isExpo) {
+    output = output.replace(/(['"])react-native\1/g, '$1react-native-web$1');
+  }
+  // Retire les points d'entrée natifs (registerRootComponent / AppRegistry) : le rendu est piloté par l'index généré.
+  return output.replace(/^[^\n]*\b(?:registerRootComponent|AppRegistry\.registerComponent)\s*\([^\n]*$/gm, '');
+}
+
+function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
+  const warnings = [...baseWarnings];
+
+  if (Object.keys(rawFiles).length === 0) {
+    throw new ImportError(
+      'NO_FILES',
+      'Aucun fichier de code exploitable après filtrage (node_modules, binaires et dossiers de build sont ignorés).',
+    );
+  }
+
+  let pkg = {};
+  if (rawFiles['package.json'] !== undefined) {
+    try {
+      pkg = JSON.parse(rawFiles['package.json']);
+    } catch {
+      warnings.push('package.json invalide : configuration par défaut appliquée.');
+    }
+  } else {
+    warnings.push('Aucun package.json détecté : configuration React par défaut.');
+  }
+
+  const declared = pkg.dependencies || {};
+  const detected = { ...declared, ...(pkg.devDependencies || {}) };
+
+  const usesReactNative = Object.entries(rawFiles).some(
+    ([path, code]) => /\.(jsx?|tsx?)$/.test(path) && /(['"])react-native\1/.test(code),
+  );
+  const isExpo = Boolean(detected.expo || detected['react-native'] || usesReactNative);
+  const isNext = Boolean(detected.next);
+  const hasTailwind = Boolean(detected.tailwindcss);
+  const hasTs = Object.keys(rawFiles).some((path) => /\.tsx?$/.test(path));
+
+  const kind = isExpo
+    ? 'Expo / React Native Web'
+    : isNext
+      ? 'Next.js (léger)'
+      : detected.vite
+        ? 'Vite + React'
+        : 'React';
+
+  if (isNext) {
+    warnings.push('Next.js : rendu client uniquement. Les routes serveur et les modules next/* ne sont pas supportés.');
+  }
+
+  const dependencies = {};
+  const skipped = [];
+  for (const [name, version] of Object.entries(declared)) {
+    if (SKIPPED_DEPENDENCIES.has(name) || SKIPPED_DEPENDENCY_PATTERN.test(name)) {
+      skipped.push(name);
+      continue;
+    }
+    if (typeof version !== 'string' || UNSUPPORTED_VERSION_PATTERN.test(version)) continue;
+    dependencies[name] = version;
+  }
+  if (isExpo) dependencies['react-native-web'] = '0.19.13';
+  if (skipped.length > 0) {
+    warnings.push(`Dépendances non compatibles avec le web ignorées : ${skipped.join(', ')}.`);
+  }
+
+  const entryPath = ENTRY_CANDIDATES.find((path) => rawFiles[path] !== undefined);
+  const mainPath = MAIN_CANDIDATES.find((path) => rawFiles[path] !== undefined);
+  if (!entryPath && !mainPath) {
+    throw new ImportError(
+      'NO_ENTRY',
+      "Point d'entrée introuvable (App.jsx, App.tsx, App.js, src/main.jsx, index.js…).",
+    );
+  }
+
+  const indexFile = `index.${hasTs ? 'tsx' : 'js'}`;
+  const cssPath = CSS_CANDIDATES.find((path) => rawFiles[path] !== undefined);
+  const cssImport = cssPath ? `import './${cssPath}';\n` : '';
+
+  const sandpackFiles = {};
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (path === 'package.json') continue;
+    sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo), envVars) };
+  }
+
+  // Variables d'environnement : fichier .env virtuel + shim process.env importé en premier.
+  const envKeys = Object.keys(envVars);
+  const envImport = envKeys.length > 0 ? "import './__env.js';\n" : '';
+  if (envKeys.length > 0) {
+    sandpackFiles['/.env'] = {
+      code: `${envKeys.map((key) => `${key}=${envVars[key]}`).join('\n')}\n`,
+    };
+    sandpackFiles['/__env.js'] = {
+      code: `globalThis.process = globalThis.process ?? {};
+globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringify(envVars)} };
+`,
+    };
+  }
+
+  let entry;
+  if (entryPath) {
+    entry = `/${indexFile}`;
+    sandpackFiles[entry] = {
+      code: `${envImport}${cssImport}import React from 'react';
+import { createRoot } from 'react-dom/client';
+import * as AppModule from './${stripExtension(entryPath)}';
+
+const App = AppModule.default ?? AppModule.App;
+
+createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+`,
+    };
+  } else if (ROOT_INDEX_FILES.includes(mainPath)) {
+    entry = `/${mainPath}`;
+    if (envImport) {
+      sandpackFiles[entry] = { code: `${envImport}${sandpackFiles[entry].code}` };
+    }
+  } else {
+    entry = `/${indexFile}`;
+    sandpackFiles[entry] = {
+      code: `${envImport}${cssImport}import './${stripExtension(mainPath)}';\n`,
+    };
+  }
+
+  return {
+    id: `${Date.now()}`,
+    name: pkg.name || label,
+    label,
+    kind,
+    template: hasTs ? 'react-ts' : 'react',
+    entry,
+    sandpackFiles,
+    dependencies,
+    externalResources: hasTailwind ? ['https://cdn.tailwindcss.com'] : [],
+    fileCount: Object.keys(rawFiles).length,
+    warnings,
+    rawFiles,
+    baseWarnings,
+  };
+}
+
+/* ============================================================================
+ * Sous-composants
+ * ========================================================================== */
+
+function DeviceFrame({ device, children }) {
+  if (device === 'desktop') {
+    return (
+      <div className="h-full w-full overflow-hidden rounded-lg border border-white/10 bg-white">
+        {children}
+      </div>
+    );
+  }
+
+  const isTablet = device === 'tablet';
+  return (
+    <div
+      className={`relative flex flex-col bg-zinc-950 p-3 shadow-2xl ring-1 ring-white/10 ${
+        isTablet ? 'rounded-[28px]' : 'rounded-[52px]'
+      }`}
+      style={{
+        height: '100%',
+        maxHeight: isTablet ? 1180 : 844,
+        maxWidth: '100%',
+        aspectRatio: isTablet ? '820 / 1180' : '390 / 844',
+      }}
+    >
+      {!isTablet && (
+        <div className="absolute left-1/2 top-5 z-10 h-7 w-28 -translate-x-1/2 rounded-full bg-black" aria-hidden="true" />
+      )}
+      <div
+        className={`relative min-h-0 flex-1 overflow-hidden bg-white ${
+          isTablet ? 'rounded-[20px]' : 'rounded-[40px]'
+        }`}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Workspace({ view, device, sidebarOpen, consoleOpen, onToggleConsole }) {
+  return (
+    <div className="flex min-h-0 flex-1">
+      {sidebarOpen && (
+        <aside className="flex w-60 shrink-0 flex-col border-r border-white/10 bg-zinc-950">
+          <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            Fichiers
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto">
+            <SandpackFileExplorer />
+          </div>
+        </aside>
+      )}
+
+      <section className="flex min-w-0 flex-1 flex-col">
+        <div className="relative min-h-0 flex-1">
+          {view === 'code' ? (
+            <SandpackCodeEditor showTabs showLineNumbers style={{ height: '100%' }} />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center overflow-auto bg-zinc-900 p-6">
+              <DeviceFrame device={device}>
+                <SandpackPreview
+                  showOpenInCodeSandbox={false}
+                  showRefreshButton
+                  showSandpackErrorOverlay
+                  style={{ height: '100%', width: '100%' }}
+                />
+              </DeviceFrame>
+            </div>
+          )}
+        </div>
+
+        <div className="border-t border-white/10 bg-zinc-950">
+          <button
+            type="button"
+            onClick={onToggleConsole}
+            aria-expanded={consoleOpen}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-xs text-zinc-400 transition hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+          >
+            <Terminal size={14} aria-hidden="true" />
+            Console {consoleOpen ? '(masquer)' : '(afficher)'}
+          </button>
+          {consoleOpen && <SandpackConsole style={{ height: 180 }} />}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function EnvModal({ initialText, onClose, onSave }) {
+  const [text, setText] = useState(initialText);
+  const { vars, errors } = parseEnvText(text);
+  const count = Object.keys(vars).length;
+  const serviceRoleDetected = Object.entries(vars).some(
+    ([key, value]) => /SERVICE_ROLE/i.test(key) || /service_role/i.test(value),
+  );
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="env-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onClose();
+      }}
+    >
+      <div className="flex w-full max-w-xl flex-col gap-4 rounded-2xl border border-white/10 bg-zinc-900 p-6 shadow-2xl">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 id="env-modal-title" className="text-base font-semibold">Variables d'environnement</h2>
+            <p className="mt-1 text-sm text-zinc-400">
+              Collez une variable par ligne (ex. <code className="text-zinc-300">EXPO_PUBLIC_SUPABASE_URL=https://…</code>).
+              Elles sont injectées dans l'aperçu et mémorisées dans ce navigateur uniquement.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fermer"
+            className="rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+
+        <textarea
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          rows={8}
+          spellCheck={false}
+          autoComplete="off"
+          placeholder={'EXPO_PUBLIC_SUPABASE_URL=https://xxxx.supabase.co\nEXPO_PUBLIC_SUPABASE_ANON_KEY=eyJ...'}
+          aria-label="Contenu des variables d'environnement"
+          className="w-full resize-y rounded-lg border border-white/10 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 outline-none focus:border-violet-500 focus-visible:ring-2 focus-visible:ring-violet-500"
+        />
+
+        {serviceRoleDetected && (
+          <p role="alert" className="flex items-start gap-2 rounded-lg bg-red-500/10 p-3 text-xs text-red-200">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            Une clé service_role a été détectée. Ne l'utilisez jamais dans une application mobile ou une prévisualisation : seule la clé anon doit être saisie.
+          </p>
+        )}
+
+        {errors.length > 0 && (
+          <ul className="space-y-1 text-xs text-amber-300">
+            {errors.map((message) => (
+              <li key={message} className="flex items-center gap-1.5">
+                <AlertTriangle size={12} aria-hidden="true" />
+                {message}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+          <span className="text-xs text-zinc-500">
+            {count} variable{count > 1 ? 's' : ''} valide{count > 1 ? 's' : ''}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setText('')}
+              className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+            >
+              <Trash2 size={14} aria-hidden="true" />
+              Effacer
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-white/10 px-3 py-2 text-sm hover:bg-white/10"
+            >
+              Annuler
+            </button>
+            <button
+              type="button"
+              onClick={() => onSave(text)}
+              className="rounded-lg bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400"
+            >
+              Enregistrer
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * Application
+ * ========================================================================== */
+
+export default function App() {
+  const [project, setProject] = useState(null);
+  const [envText, setEnvText] = useState(loadStoredEnv);
+  const [envModalOpen, setEnvModalOpen] = useState(false);
+  const [envRevision, setEnvRevision] = useState(0);
+  const [device, setDevice] = useState('mobile');
+  const [view, setView] = useState('preview');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [repoUrl, setRepoUrl] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('');
+  const [error, setError] = useState(null);
+  const [dragging, setDragging] = useState(false);
+  const fileInputRef = useRef(null);
+
+  const runImport = async (task, fallbackMessage) => {
+    setBusy(true);
+    setError(null);
+    setStatus('');
+    try {
+      const next = await task((message) => setStatus(message));
+      setProject(next);
+      setView('preview');
+    } catch (err) {
+      console.error(err);
+      setError(err instanceof ImportError ? err.message : fallbackMessage);
+    } finally {
+      setBusy(false);
+      setStatus('');
+    }
+  };
+
+  const handleZipFile = (file) => {
+    if (!file) return;
+    if (!/\.zip$/i.test(file.name)) {
+      setError('Format non supporté : déposez une archive .zip.');
+      return;
+    }
+
+    runImport(async (onStatus) => {
+      onStatus("Décompression de l'archive…");
+      const zip = await JSZip.loadAsync(file);
+      const entries = Object.values(zip.files).filter((entry) => !entry.dir);
+
+      if (entries.length === 0) throw new ImportError('EMPTY', 'Archive ZIP vide.');
+
+      const root = detectZipRoot(entries.map((entry) => entry.name));
+      const files = {};
+      const warnings = [];
+
+      for (const entry of entries) {
+        const path = root && entry.name.startsWith(root) ? entry.name.slice(root.length) : entry.name;
+        if (!path || isIgnoredPath(path)) continue;
+        if (Object.keys(files).length >= MAX_FILES) {
+          warnings.push(`Projet tronqué à ${MAX_FILES} fichiers.`);
+          break;
+        }
+        const bytes = await entry.async('uint8array');
+        if (bytes.byteLength > MAX_FILE_BYTES) continue;
+        files[path] = new TextDecoder('utf-8').decode(bytes);
+      }
+
+      return buildProject(files, file.name.replace(/\.zip$/i, ''), warnings);
+    }, "Impossible de lire cette archive ZIP. Vérifiez qu'il s'agit d'un fichier ZIP valide.");
+  };
+
+  const handleGithub = () => {
+    if (!repoUrl.trim()) return;
+    runImport(async (onStatus) => {
+      const result = await importFromGithub(repoUrl, onStatus);
+      const warnings = result.truncated
+        ? ["Arborescence tronquée par GitHub : certains fichiers peuvent manquer."]
+        : [];
+      return buildProject(result.files, result.label, warnings);
+    }, 'Import GitHub impossible. Réessayez plus tard ou utilisez un fichier ZIP.');
+  };
+
+  const onDragOver = (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    setDragging(true);
+  };
+
+  const onDragLeave = (event) => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+  };
+
+  const onDrop = (event) => {
+    event.preventDefault();
+    setDragging(false);
+    handleZipFile(event.dataTransfer?.files?.[0]);
+  };
+
+  const openFilePicker = () => fileInputRef.current?.click();
+
+  const envVars = useMemo(() => parseEnvText(envText).vars, [envText]);
+  const envCount = Object.keys(envVars).length;
+
+  // Recompile le projet brut à chaque changement de variables : l'aperçu reflète toujours l'environnement courant.
+  const compiled = useMemo(
+    () => (project ? buildProject(project.rawFiles, project.label, project.baseWarnings, envVars) : null),
+    [project, envVars],
+  );
+
+  const handleSaveEnv = (text) => {
+    setEnvText(text);
+    saveStoredEnv(text);
+    setEnvRevision((revision) => revision + 1);
+    setEnvModalOpen(false);
+  };
+
+  const dropZone = (
+    <div className="flex flex-1 items-center justify-center p-6">
+      <div
+        className={`flex max-w-lg flex-col items-center gap-4 rounded-3xl border-2 border-dashed p-10 text-center transition ${
+          dragging ? 'border-violet-400 bg-violet-500/10' : 'border-white/15 bg-zinc-900/60'
+        }`}
+      >
+        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-zinc-800">
+          <FileArchive size={28} aria-hidden="true" />
+        </div>
+        <h2 className="text-lg font-semibold">Déposez l'archive ZIP de votre projet</h2>
+        <p className="text-sm text-zinc-400">
+          Sur GitHub : <em>Code → Download ZIP</em>. Ou collez l'URL d'un dépôt public ci-dessus.
+          Aucune commande locale n'est nécessaire.
+        </p>
+        <button
+          type="button"
+          onClick={openFilePicker}
+          disabled={busy}
+          className="rounded-xl bg-violet-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-violet-500 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400"
+        >
+          Choisir un fichier .zip
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      className="flex h-screen flex-col bg-zinc-950 font-sans text-zinc-100"
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      <header className="flex flex-wrap items-center gap-3 border-b border-white/10 bg-zinc-900/80 px-4 py-3 backdrop-blur">
+        <div className="flex items-center gap-2 pr-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 to-fuchsia-500">
+            <Rocket size={16} aria-hidden="true" />
+          </div>
+          <span className="text-sm font-semibold">Preview Studio</span>
+        </div>
+
+        <form
+          className="flex min-w-[260px] flex-1 items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            handleGithub();
+          }}
+        >
+          <div className="relative flex-1">
+            <Github
+              size={16}
+              className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500"
+              aria-hidden="true"
+            />
+            <input
+              type="url"
+              value={repoUrl}
+              onChange={(event) => setRepoUrl(event.target.value)}
+              placeholder="https://github.com/utilisateur/depot"
+              aria-label="URL du dépôt GitHub public"
+              disabled={busy}
+              className="w-full rounded-lg border border-white/10 bg-zinc-900 py-2 pl-9 pr-3 text-sm outline-none transition focus:border-violet-500 focus-visible:ring-2 focus-visible:ring-violet-500 disabled:opacity-50"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={busy || !repoUrl.trim()}
+            className="flex items-center gap-2 rounded-lg bg-violet-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400"
+          >
+            {busy ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <Link2 size={16} aria-hidden="true" />}
+            Charger
+          </button>
+        </form>
+
+        <button
+          type="button"
+          onClick={openFilePicker}
+          disabled={busy}
+          className="flex items-center gap-2 rounded-lg border border-white/10 bg-zinc-800 px-3 py-2 text-sm transition hover:bg-zinc-700 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+        >
+          <Upload size={16} aria-hidden="true" />
+          Importer un ZIP
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".zip,application/zip"
+          className="hidden"
+          onChange={(event) => {
+            handleZipFile(event.target.files?.[0]);
+            event.target.value = '';
+          }}
+        />
+
+        <button
+          type="button"
+          onClick={() => setEnvModalOpen(true)}
+          className="flex items-center gap-2 rounded-lg border border-white/10 bg-zinc-800 px-3 py-2 text-sm transition hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+        >
+          <KeyRound size={16} aria-hidden="true" />
+          Variables .env
+          {envCount > 0 && (
+            <span className="rounded-full bg-violet-600 px-1.5 text-[11px] font-semibold text-white">{envCount}</span>
+          )}
+        </button>
+
+        <div role="radiogroup" aria-label="Taille d'écran" className="flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 p-1">
+          {Object.entries(DEVICES).map(([key, config]) => {
+            const Icon = config.icon;
+            const active = device === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                aria-label={config.label}
+                title={config.label}
+                onClick={() => setDevice(key)}
+                className={`rounded-md p-1.5 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 ${
+                  active ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Icon size={16} aria-hidden="true" />
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 p-1">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((open) => !open)}
+            aria-pressed={sidebarOpen}
+            aria-label="Afficher ou masquer l'explorateur"
+            title="Explorateur de fichiers"
+            disabled={!project}
+            className="rounded-md p-1.5 text-zinc-400 transition hover:text-zinc-200 disabled:opacity-30"
+          >
+            <PanelLeft size={16} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('preview')}
+            aria-pressed={view === 'preview'}
+            aria-label="Aperçu"
+            title="Aperçu"
+            disabled={!project}
+            className={`rounded-md p-1.5 transition disabled:opacity-30 ${view === 'preview' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+          >
+            <Eye size={16} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('code')}
+            aria-pressed={view === 'code'}
+            aria-label="Éditeur de code"
+            title="Éditeur de code"
+            disabled={!project}
+            className={`rounded-md p-1.5 transition disabled:opacity-30 ${view === 'code' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+          >
+            <Code2 size={16} aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      {busy && (
+        <div role="status" className="flex items-center gap-2 border-b border-white/10 bg-violet-500/10 px-4 py-2 text-sm text-violet-200">
+          <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+          {status || 'Traitement en cours…'}
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" className="flex items-start gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-200">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span className="flex-1">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            aria-label="Fermer le message"
+            className="rounded p-0.5 hover:bg-red-500/20"
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {compiled && !busy && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-white/10 bg-zinc-900/50 px-4 py-2 text-xs text-zinc-400">
+          <span className="flex items-center gap-1.5 font-medium text-emerald-300">
+            <CheckCircle2 size={14} aria-hidden="true" />
+            {compiled.name}
+          </span>
+          <span>{compiled.kind}</span>
+          <span>{compiled.fileCount} fichiers</span>
+          {envCount > 0 && <span className="text-violet-300">{envCount} variable{envCount > 1 ? 's' : ''} injectée{envCount > 1 ? 's' : ''}</span>}
+          {compiled.warnings.map((warning) => (
+            <span key={warning} className="flex items-center gap-1 text-amber-300">
+              <AlertTriangle size={12} aria-hidden="true" />
+              {warning}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <main className="relative flex min-h-0 flex-1 flex-col">
+        {compiled ? (
+          <SandpackProvider
+            key={`${project.id}-${envRevision}`}
+            theme="dark"
+            template={compiled.template}
+            files={compiled.sandpackFiles}
+            customSetup={{ dependencies: compiled.dependencies, entry: compiled.entry }}
+            options={{
+              externalResources: compiled.externalResources,
+              recompileMode: 'delayed',
+              recompileDelay: 500,
+            }}
+          >
+            <Workspace
+              view={view}
+              device={device}
+              sidebarOpen={sidebarOpen}
+              consoleOpen={consoleOpen}
+              onToggleConsole={() => setConsoleOpen((open) => !open)}
+            />
+          </SandpackProvider>
+        ) : (
+          dropZone
+        )}
+
+        {envModalOpen && (
+          <EnvModal
+            initialText={envText}
+            onClose={() => setEnvModalOpen(false)}
+            onSave={handleSaveEnv}
+          />
+        )}
+
+        {dragging && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/70 text-lg font-semibold text-violet-200">
+            Relâchez l'archive ZIP pour lancer l'aperçu
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
