@@ -33,12 +33,14 @@ import {
  * ========================================================================== */
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_FILES = 400;
+const MAX_FILES = 600;
 const FETCH_CONCURRENCY = 8;
 
 const IGNORED_SEGMENTS = new Set([
   'node_modules', '.git', '.expo', 'dist', 'build', '.next', 'coverage',
   '.turbo', '.vercel', '.cache', '__MACOSX',
+  // Dossiers natifs ou serveur d'un monorepo : jamais nécessaires à l'aperçu web.
+  'backend', 'server', 'android', 'ios', 'supabase',
 ]);
 
 const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|tailwind\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
@@ -58,6 +60,20 @@ const MAIN_CANDIDATES = [
 ];
 
 const ROOT_INDEX_FILES = ['index.js', 'index.jsx', 'index.ts', 'index.tsx'];
+
+// Point d'entrée d'Expo Router (aperçu sans navigation).
+const ROUTER_INDEX_CANDIDATES = ['app/index.tsx', 'app/index.jsx', 'app/index.ts', 'app/index.js'];
+
+// Ordre de chargement : les fichiers les plus utiles partent en premier si la limite est atteinte.
+const PRIORITY_RULES = [
+  [0, /(^|\/)package\.json$/],
+  [1, /(^|\/)App\.[jt]sx?$/],
+  [2, /(^|\/)(src|app)\//],
+  [3, /(^|\/)(expo|frontend|web)\//],
+];
+
+// Dépendances qui identifient une application front (racine ou sous-dossier).
+const APP_ROOT_FRAMEWORKS = ['expo', 'expo-router', 'react-native', 'react', 'vite'];
 
 const CSS_CANDIDATES = [
   'src/index.css', 'src/globals.css', 'src/styles.css',
@@ -168,6 +184,68 @@ function injectEnv(code, envVars) {
   return output;
 }
 
+function filePriority(path) {
+  const rule = PRIORITY_RULES.find(([, pattern]) => pattern.test(path));
+  return rule ? rule[0] : 4;
+}
+
+/** Trie par priorité puis applique la limite de fichiers. */
+function prioritize(paths, limit) {
+  return [...paths]
+    .sort((a, b) => filePriority(a) - filePriority(b) || a.localeCompare(b))
+    .slice(0, limit);
+}
+
+/**
+ * Choisit le dossier applicatif à partir des package.json trouvés (profondeur ≤ 2).
+ * La racine l'emporte si elle contient une application ; sinon le sous-dossier le plus proche,
+ * Expo prioritaire à profondeur égale. Retourne '' pour la racine, 'expo/' pour un sous-dossier.
+ */
+function selectAppRoot(packageFiles) {
+  const candidates = [];
+  for (const [path, text] of Object.entries(packageFiles)) {
+    const prefix = path.slice(0, path.length - 'package.json'.length);
+    const depth = prefix.split('/').filter(Boolean).length;
+    if (depth > 2) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+    if (!APP_ROOT_FRAMEWORKS.some((name) => name in deps)) continue;
+    candidates.push({
+      prefix,
+      depth,
+      expo: Boolean(deps.expo || deps['expo-router'] || deps['react-native']),
+    });
+  }
+  candidates.sort((a, b) => a.depth - b.depth || Number(b.expo) - Number(a.expo));
+  return candidates[0]?.prefix ?? '';
+}
+
+/** Lit les package.json candidats via readText et détermine le dossier applicatif. */
+async function resolveAppRoot(paths, readText) {
+  const packageFiles = {};
+  for (const path of paths) {
+    if (!/(^|\/)package\.json$/.test(path) || path.split('/').length > 3) continue;
+    try {
+      packageFiles[path] = await readText(path);
+    } catch {
+      // Un package.json illisible est simplement ignoré.
+    }
+  }
+  return selectAppRoot(packageFiles);
+}
+
+/** Ne garde que les chemins du dossier applicatif, exprimés relativement à celui-ci. */
+function scopePaths(paths, appRoot) {
+  return paths
+    .filter((path) => path.startsWith(appRoot))
+    .map((path) => path.slice(appRoot.length));
+}
+
 function stripExtension(path) {
   return path.replace(/\.(jsx?|tsx?)$/, '');
 }
@@ -231,9 +309,25 @@ async function importFromGithub(input, onStatus) {
     );
   }
 
-  const candidates = tree.tree
+  const blobPaths = tree.tree
     .filter((node) => node.type === 'blob' && !isIgnoredPath(node.path) && (node.size ?? 0) <= MAX_FILE_BYTES)
-    .slice(0, MAX_FILES);
+    .map((node) => node.path);
+
+  const rawUrl = (path) =>
+    `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${path.split('/').map(encodeURIComponent).join('/')}`;
+  const readRaw = async (path) => {
+    const response = await fetch(rawUrl(path));
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.text();
+  };
+
+  // Détection du dossier applicatif (racine ou sous-dossier type expo/), puis tri par priorité et limite.
+  const appRoot = await resolveAppRoot(blobPaths, readRaw);
+  if (appRoot) onStatus(`Dossier applicatif détecté : ${appRoot}`);
+  const candidates = prioritize(scopePaths(blobPaths, appRoot), MAX_FILES).map((key) => ({
+    key,
+    path: `${appRoot}${key}`,
+  }));
 
   if (candidates.length === 0) {
     throw new ImportError('NO_FILES', 'Aucun fichier de code exploitable dans ce dépôt.');
@@ -250,7 +344,7 @@ async function importFromGithub(input, onStatus) {
           const response = await fetch(
             `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${encodedPath}`,
           );
-          if (response.ok) files[node.path] = await response.text();
+          if (response.ok) files[node.key] = await response.text();
         } catch {
           // Une erreur réseau ponctuelle sur un fichier ne doit pas bloquer tout l'import.
         } finally {
@@ -261,7 +355,12 @@ async function importFromGithub(input, onStatus) {
     );
   }
 
-  return { files, label: `${owner}/${repo}`, truncated: Boolean(tree.truncated) };
+  return {
+    files,
+    label: `${owner}/${repo}${appRoot ? `/${appRoot.slice(0, -1)}` : ''}`,
+    truncated: Boolean(tree.truncated),
+    appRoot,
+  };
 }
 
 /* ============================================================================
@@ -306,6 +405,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   );
   const isExpo = Boolean(detected.expo || detected['react-native'] || usesReactNative);
   const isNext = Boolean(detected.next);
+  const isExpoRouter = Boolean(detected['expo-router']);
   const hasTailwind = Boolean(detected.tailwindcss);
   const hasTs = Object.keys(rawFiles).some((path) => /\.tsx?$/.test(path));
 
@@ -336,8 +436,23 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
     warnings.push(`Dépendances non compatibles avec le web ignorées : ${skipped.join(', ')}.`);
   }
 
-  const entryPath = ENTRY_CANDIDATES.find((path) => rawFiles[path] !== undefined);
+  const entryPath =
+    ENTRY_CANDIDATES.find((path) => rawFiles[path] !== undefined) ??
+    (isExpoRouter ? ROUTER_INDEX_CANDIDATES.find((path) => rawFiles[path] !== undefined) : undefined);
   const mainPath = MAIN_CANDIDATES.find((path) => rawFiles[path] !== undefined);
+
+  if (isExpoRouter && !entryPath) {
+    throw new ImportError(
+      'EXPO_ROUTER',
+      "Expo Router détecté sans point d'entrée web : ajoutez app/index.tsx ou un App.tsx à la racine de l'application.",
+    );
+  }
+  if (isExpoRouter && entryPath.startsWith('app/')) {
+    warnings.push(
+      `Expo Router : aperçu de ${entryPath} sans navigation (expo-router n'est pas supporté dans l'aperçu web).`,
+    );
+  }
+
   if (!entryPath && !mainPath) {
     throw new ImportError(
       'NO_ENTRY',
@@ -656,19 +771,29 @@ export default function App() {
       if (entries.length === 0) throw new ImportError('EMPTY', 'Archive ZIP vide.');
 
       const root = detectZipRoot(entries.map((entry) => entry.name));
-      const files = {};
-      const warnings = [];
-
+      const byPath = {};
       for (const entry of entries) {
         const path = root && entry.name.startsWith(root) ? entry.name.slice(root.length) : entry.name;
         if (!path || isIgnoredPath(path)) continue;
-        if (Object.keys(files).length >= MAX_FILES) {
-          warnings.push(`Projet tronqué à ${MAX_FILES} fichiers.`);
-          break;
-        }
-        const bytes = await entry.async('uint8array');
+        byPath[path] = entry;
+      }
+
+      const allPaths = Object.keys(byPath);
+      const readText = async (path) => new TextDecoder('utf-8').decode(await byPath[path].async('uint8array'));
+
+      // Même logique que pour GitHub : dossier applicatif, puis priorité et limite.
+      const appRoot = await resolveAppRoot(allPaths, readText);
+      const scoped = scopePaths(allPaths, appRoot);
+      const selected = prioritize(scoped, MAX_FILES);
+      const warnings = [];
+      if (appRoot) warnings.push(`Sous-dossier applicatif détecté : ${appRoot}`);
+      if (selected.length < scoped.length) warnings.push(`Projet tronqué à ${MAX_FILES} fichiers.`);
+
+      const files = {};
+      for (const relPath of selected) {
+        const bytes = await byPath[`${appRoot}${relPath}`].async('uint8array');
         if (bytes.byteLength > MAX_FILE_BYTES) continue;
-        files[path] = new TextDecoder('utf-8').decode(bytes);
+        files[relPath] = new TextDecoder('utf-8').decode(bytes);
       }
 
       return buildProject(files, file.name.replace(/\.zip$/i, ''), warnings);
@@ -679,9 +804,9 @@ export default function App() {
     if (!repoUrl.trim()) return;
     runImport(async (onStatus) => {
       const result = await importFromGithub(repoUrl, onStatus);
-      const warnings = result.truncated
-        ? ["Arborescence tronquée par GitHub : certains fichiers peuvent manquer."]
-        : [];
+      const warnings = [];
+      if (result.appRoot) warnings.push(`Sous-dossier applicatif détecté : ${result.appRoot}`);
+      if (result.truncated) warnings.push('Arborescence tronquée par GitHub : certains fichiers peuvent manquer.');
       return buildProject(result.files, result.label, warnings);
     }, 'Import GitHub impossible. Réessayez plus tard ou utilisez un fichier ZIP.');
   };
