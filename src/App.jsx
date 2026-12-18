@@ -1288,19 +1288,128 @@ const PREVIEW_ERROR_BOUNDARY = `class PreviewErrorBoundary extends React.Compone
   }
 }`;
 
-const PREVIEW_PROVIDER_NAMES = ['AuthProvider', 'ProfileProvider', 'ThemeProvider'];
+const PREVIEW_TEST_FILE = /(^|\/)(__tests__|__mocks__|tests?)\/|\.(test|spec)\.[jt]sx?$/;
+const PREVIEW_PROVIDER_EXPORTS = [
+  { regex: /export\s+(?:const|function|class)\s+([A-Za-z_$][\w$]*Provider)\b/g, isDefault: false },
+  { regex: /export\s+default\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*Provider)\b/g, isDefault: true },
+  { regex: /export\s+default\s+([A-Za-z_$][\w$]*Provider)\b\s*;?/g, isDefault: true },
+];
 
-/** Détecte les Providers exportés nommément par le projet (ordre : Auth > Profile > Theme, du plus externe au plus interne). */
-function detectProviders(rawFiles) {
-  const found = [];
-  for (const name of PREVIEW_PROVIDER_NAMES) {
-    const declaration = new RegExp(`export\\s+(?:const|function|class)\\s+${name}\\b|export\\s*\\{[^}]*\\b${name}\\b`);
-    const exporter = Object.entries(rawFiles).find(
-      ([path, code]) => /\.(jsx?|tsx?)$/.test(path) && declaration.test(code),
-    );
-    if (exporter) found.push({ name, path: exporter[0] });
+/** Providers exportés par un fichier : nommés, export default, ou via export { ... as XProvider }. */
+function findProviderExports(code) {
+  const exports = [];
+  for (const { regex, isDefault } of PREVIEW_PROVIDER_EXPORTS) {
+    for (const match of code.matchAll(regex)) {
+      exports.push({ name: match[1], isDefault });
+    }
   }
-  return found;
+  for (const match of code.matchAll(/export\s*\{([^}]*)\}/g)) {
+    for (const part of match[1].split(',')) {
+      const exported = part.trim().split(/\s+as\s+/).pop();
+      if (exported && /Provider$/.test(exported)) exports.push({ name: exported, isDefault: false });
+    }
+  }
+  return exports;
+}
+
+/** Tous les composants *Provider exportés par le projet (hors tests), sans doublon. */
+function collectProviderCandidates(rawFiles) {
+  const candidates = [];
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (!/\.(jsx?|tsx?)$/.test(path) || PREVIEW_TEST_FILE.test(path)) continue;
+    for (const provider of findProviderExports(code)) {
+      candidates.push({ ...provider, path });
+    }
+  }
+  return candidates;
+}
+
+/** Ordre de repli quand app/_layout est absent : Auth (externe), puis Profile/User, puis Theme. */
+function providerRank(name) {
+  if (/Auth/i.test(name)) return 0;
+  if (/Profile|User/i.test(name)) return 1;
+  if (/Theme/i.test(name)) return 2;
+  return 3;
+}
+
+/** Résout un chemin sans extension vers un fichier du projet (exact, extension, puis dossier index). */
+function resolveExactStem(stem, rawFiles) {
+  if (rawFiles[stem] !== undefined) return stripExtension(stem);
+  if (RESOLVE_EXTENSIONS.some((ext) => rawFiles[`${stem}${ext}`] !== undefined)) return stem;
+  if (RESOLVE_EXTENSIONS.some((ext) => rawFiles[`${stem}/index${ext}`] !== undefined)) return `${stem}/index`;
+  return null;
+}
+
+/** Chemin d'import (depuis la racine Sandpack) d'un import de app/_layout : alias, relatif ou paquet déclaré. */
+function resolveLayoutImport(fromFile, specifier, rawFiles, dependencies) {
+  if (specifier.startsWith('@/') || specifier.startsWith('~/')) {
+    const stem = resolveModuleTarget(specifier.slice(2), rawFiles);
+    return stem ? `./${stem}` : null;
+  }
+  if (specifier.startsWith('.')) {
+    const parts = fromFile.split('/').slice(0, -1);
+    for (const segment of specifier.split('/')) {
+      if (segment === '' || segment === '.') continue;
+      if (segment === '..') parts.pop();
+      else parts.push(segment);
+    }
+    const stem = resolveExactStem(parts.join('/'), rawFiles);
+    return stem ? `./${stem}` : null;
+  }
+  return dependencies[packageName(specifier)] !== undefined ? specifier : null;
+}
+
+/** Providers entourant l'app, dans l'ordre réel de app/_layout (premier tag = le plus externe). */
+function readLayoutProviders(rawFiles, dependencies) {
+  const layoutPath = ['app/_layout.tsx', 'app/_layout.jsx'].find((path) => rawFiles[path] !== undefined);
+  if (!layoutPath) return [];
+  const code = rawFiles[layoutPath];
+  const imports = new Map();
+  for (const match of code.matchAll(/import\s+([\s\S]*?)\s+from\s+(['"])([^'"]+)\2/g)) {
+    const clause = match[1];
+    if (/^type\s/.test(clause)) continue;
+    const importPath = resolveLayoutImport(layoutPath, match[3], rawFiles, dependencies);
+    if (!importPath) continue;
+    for (const named of clause.matchAll(/\{([^}]*)\}/g)) {
+      for (const part of named[1].split(',')) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const [imported, local] = trimmed.split(/\s+as\s+/).map((item) => item.trim());
+        imports.set(local || imported, { name: imported, isDefault: false, importPath });
+      }
+    }
+    const defaultName = clause.replace(/\{[^}]*\}/g, '').replace(/\*\s+as\s+[\w$]+/, '').replace(/,/g, '').trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(defaultName)) {
+      imports.set(defaultName, { name: defaultName, isDefault: true, importPath });
+    }
+  }
+  const ordered = [];
+  for (const match of code.matchAll(/<([A-Za-z_$][\w$]*Provider)\b/g)) {
+    const local = match[1];
+    const info = imports.get(local);
+    if (!info || ordered.some((item) => item.local === local)) continue;
+    ordered.push({ local, ...info });
+  }
+  return ordered;
+}
+
+/** Liste finale des Providers : ceux de app/_layout en premier (externes), puis les autres détectés dans le projet. */
+function buildProviderList(rawFiles, dependencies) {
+  const seen = new Set();
+  const list = [];
+  const add = (item) => {
+    const key = `${item.importPath}#${item.name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push(item);
+  };
+  readLayoutProviders(rawFiles, dependencies).forEach(add);
+  collectProviderCandidates(rawFiles)
+    .sort((a, b) => providerRank(a.name) - providerRank(b.name) || a.name.localeCompare(b.name))
+    .forEach((candidate) =>
+      add({ name: candidate.name, isDefault: candidate.isDefault, importPath: `./${stripExtension(candidate.path)}` }),
+    );
+  return list;
 }
 
 // Globales attendues par le code React Native, définies avant tout autre module du projet.
@@ -1451,9 +1560,13 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
   let entry;
   if (entryPath) {
     entry = `/${indexFile}`;
-    const providers = detectProviders(rawFiles);
+    const providers = buildProviderList(rawFiles, dependencies);
     const providerImports = providers
-      .map((provider, index) => `import { ${provider.name} as PreviewProvider${index} } from './${stripExtension(provider.path)}';`)
+      .map((provider, index) =>
+        provider.isDefault
+          ? `import PreviewProvider${index} from '${provider.importPath}';`
+          : `import { ${provider.name} as PreviewProvider${index} } from '${provider.importPath}';`,
+      )
       .join('\n');
     const providerList = providers.map((_, index) => `PreviewProvider${index}`).join(', ');
     sandpackFiles[entry] = {
