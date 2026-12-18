@@ -137,32 +137,78 @@ function isIgnoredPath(path) {
  * Analyse un bloc de type .env (KEY=VALUE, commentaires "#", préfixe "export" toléré).
  * Retourne les variables valides et la liste des lignes rejetées.
  */
+/** Position du guillemet fermant (ignore les guillemets échappés \" en mode double). */
+function findClosingQuote(body, quote) {
+  for (let i = 0; i < body.length; i++) {
+    if (quote === '"' && body[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (body[i] === quote) return i;
+  }
+  return -1;
+}
+
+/** Décode les échappements d'une valeur entre guillemets doubles. */
+function unescapeDoubleQuoted(body) {
+  const escapes = { n: '\n', r: '\r', t: '\t', '"': '"', '\\': '\\' };
+  return body.replace(/\\([nrt"\\])/g, (match, char) => escapes[char]);
+}
+
+/**
+ * Analyse un bloc de type .env : KEY=VALUE, commentaires "#", préfixe "export" toléré,
+ * valeurs entre guillemets pouvant s'étendre sur plusieurs lignes et contenir \n.
+ * Retourne les variables valides et la liste des lignes rejetées.
+ */
 function parseEnvText(text) {
   const vars = {};
   const errors = [];
-  text.split(/\r?\n/).forEach((rawLine, index) => {
-    const line = rawLine.trim().replace(/^export\s+/, '');
-    if (!line || line.startsWith('#')) return;
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim().replace(/^export\s+/, '');
+    if (!line || line.startsWith('#')) continue;
     const separator = line.indexOf('=');
     if (separator <= 0) {
-      errors.push(`Ligne ${index + 1} ignorée : format attendu KEY=VALUE`);
-      return;
+      errors.push(`Ligne ${i + 1} ignorée : format attendu KEY=VALUE`);
+      continue;
     }
     const key = line.slice(0, separator).trim();
-    let value = line.slice(separator + 1).trim();
     if (!ENV_KEY_PATTERN.test(key)) {
-      errors.push(`Ligne ${index + 1} ignorée : nom de variable invalide (« ${key} »)`);
-      return;
+      errors.push(`Ligne ${i + 1} ignorée : nom de variable invalide (« ${key} »)`);
+      continue;
     }
-    if (
-      value.length >= 2 &&
-      ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
-    ) {
-      value = value.slice(1, -1);
+    const raw = line.slice(separator + 1).trim();
+    const quote = raw[0];
+    if (quote === '"' || quote === "'") {
+      // Valeur entre guillemets : on accumule les lignes jusqu'au guillemet fermant.
+      let body = raw.slice(1);
+      let last = i;
+      let end = findClosingQuote(body, quote);
+      while (end === -1 && last + 1 < lines.length) {
+        last += 1;
+        body += `\n${lines[last]}`;
+        end = findClosingQuote(body, quote);
+      }
+      if (end === -1) {
+        errors.push(`Ligne ${i + 1} ignorée : guillemet non fermé pour ${key}`);
+        continue;
+      }
+      vars[key] = quote === '"' ? unescapeDoubleQuoted(body.slice(0, end)) : body.slice(0, end);
+      i = last;
+    } else {
+      // Valeur non entourée de guillemets : commentaire en fin de ligne (« # ») retiré.
+      vars[key] = raw.replace(/\s+#.*$/, '').trim();
     }
-    vars[key] = value;
-  });
+  }
   return { vars, errors };
+}
+
+/** Sérialise les variables en .env sûr : valeurs toujours entre guillemets, sauts de ligne échappés. */
+function serializeEnv(vars) {
+  return Object.entries(vars)
+    .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+    .join('\n')
+    .concat('\n');
 }
 
 function loadStoredEnv() {
@@ -2106,7 +2152,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   const envImport = envKeys.length > 0 ? "import './__env.js';\n" : '';
   if (envKeys.length > 0) {
     sandpackFiles['/.env'] = {
-      code: `${envKeys.map((key) => `${key}=${envVars[key]}`).join('\n')}\n`,
+      code: serializeEnv(envVars),
     };
     sandpackFiles['/__env.js'] = {
       code: `${GLOBALS_SHIM}globalThis.process = globalThis.process ?? {};
