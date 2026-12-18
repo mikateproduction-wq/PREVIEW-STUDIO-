@@ -2337,9 +2337,46 @@ function Workspace({ view, device, sidebarOpen, consoleOpen, onToggleConsole }) 
   );
 }
 
+/** Variables saisies dans des champs dédiés : elles ont priorité sur le texte libre. */
+const DEDICATED_FIELDS = [
+  {
+    key: 'EXPO_PUBLIC_SUPABASE_URL',
+    label: 'URL Supabase',
+    placeholder: 'https://xxxx.supabase.co',
+    autoComplete: 'url',
+  },
+  {
+    key: 'EXPO_PUBLIC_SUPABASE_ANON_KEY',
+    label: 'Clé anon (publique)',
+    placeholder: 'eyJ…',
+    autoComplete: 'off',
+  },
+];
+const DEDICATED_KEYS = new Set(DEDICATED_FIELDS.map((field) => field.key));
+
 function EnvModal({ initialText, onClose, onSave }) {
-  const [text, setText] = useState(initialText);
-  const { vars, errors } = parseEnvText(text);
+  const [fields, setFields] = useState(() => {
+    const initial = parseEnvText(initialText).vars;
+    return Object.fromEntries(DEDICATED_FIELDS.map((field) => [field.key, initial[field.key] ?? '']));
+  });
+  const [text, setText] = useState(() => {
+    const initial = parseEnvText(initialText).vars;
+    const rest = Object.fromEntries(Object.entries(initial).filter(([key]) => !DEDICATED_KEYS.has(key)));
+    return Object.keys(rest).length > 0 ? serializeEnv(rest) : '';
+  });
+  const parsed = parseEnvText(text);
+  const errors = parsed.errors;
+  const vars = {
+    ...Object.fromEntries(Object.entries(parsed.vars).filter(([key]) => !DEDICATED_KEYS.has(key))),
+    ...Object.fromEntries(
+      DEDICATED_FIELDS.map((field) => [field.key, fields[field.key].trim()]).filter(([, value]) => value !== ''),
+    ),
+  };
+  const urlValue = fields.EXPO_PUBLIC_SUPABASE_URL.trim();
+  const urlError =
+    urlValue !== '' && !/^https:\/\/[^\s/]+/.test(urlValue)
+      ? "L'URL doit commencer par https:// (ex. https://xxxx.supabase.co)."
+      : null;
   const count = Object.keys(vars).length;
   const serviceRoleDetected = Object.entries(vars).some(
     ([key, value]) => /SERVICE_ROLE/i.test(key) || /service_role/i.test(value),
@@ -2360,7 +2397,7 @@ function EnvModal({ initialText, onClose, onSave }) {
           <div>
             <h2 id="env-modal-title" className="text-base font-semibold">Variables d'environnement</h2>
             <p className="mt-1 text-sm text-zinc-400">
-              Collez une variable par ligne (ex. <code className="text-zinc-300">EXPO_PUBLIC_SUPABASE_URL=https://…</code>).
+              Renseignez les champs Supabase, ou collez d'autres variables une par ligne.
               Elles sont injectées dans l'aperçu et mémorisées dans ce navigateur uniquement.
             </p>
           </div>
@@ -2374,14 +2411,50 @@ function EnvModal({ initialText, onClose, onSave }) {
           </button>
         </div>
 
+        <div className="grid gap-3">
+          {DEDICATED_FIELDS.map((field) => {
+            const inputId = `env-field-${field.key}`;
+            const invalid = field.key === 'EXPO_PUBLIC_SUPABASE_URL' && urlError !== null;
+            return (
+              <div key={field.key} className="flex flex-col gap-1.5">
+                <label htmlFor={inputId} className="text-xs font-medium text-zinc-300">
+                  {field.label}
+                  <code className="ml-2 font-normal text-zinc-500">{field.key}</code>
+                </label>
+                <input
+                  id={inputId}
+                  type="text"
+                  value={fields[field.key]}
+                  onChange={(event) => setFields((current) => ({ ...current, [field.key]: event.target.value }))}
+                  placeholder={field.placeholder}
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  aria-invalid={invalid}
+                  aria-describedby={invalid ? `${inputId}-error` : undefined}
+                  className="w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200 outline-none focus:border-violet-500 focus-visible:ring-2 focus-visible:ring-violet-500"
+                />
+                {invalid && (
+                  <p id={`${inputId}-error`} className="text-xs text-amber-300">
+                    {urlError}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <label htmlFor="env-extra-text" className="text-xs font-medium text-zinc-300">
+          Autres variables <span className="font-normal text-zinc-500">(une par ligne, facultatif)</span>
+        </label>
         <textarea
+          id="env-extra-text"
           value={text}
           onChange={(event) => setText(event.target.value)}
-          rows={8}
+          rows={4}
           spellCheck={false}
           autoComplete="off"
-          placeholder={'EXPO_PUBLIC_SUPABASE_URL=https://xxxx.supabase.co\nEXPO_PUBLIC_SUPABASE_ANON_KEY=eyJ...'}
-          aria-label="Contenu des variables d'environnement"
+          placeholder={'EXPO_PUBLIC_AUTRE_CLE=valeur'}
           className="w-full resize-y rounded-lg border border-white/10 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 outline-none focus:border-violet-500 focus-visible:ring-2 focus-visible:ring-violet-500"
         />
 
@@ -2410,7 +2483,10 @@ function EnvModal({ initialText, onClose, onSave }) {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setText('')}
+              onClick={() => {
+                setText('');
+                setFields(Object.fromEntries(DEDICATED_FIELDS.map((field) => [field.key, ''])));
+              }}
               className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
             >
               <Trash2 size={14} aria-hidden="true" />
@@ -2425,8 +2501,9 @@ function EnvModal({ initialText, onClose, onSave }) {
             </button>
             <button
               type="button"
-              onClick={() => onSave(text)}
-              className="rounded-lg bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400"
+              onClick={() => onSave(serializeEnv(vars))}
+              disabled={urlError !== null}
+              className="rounded-lg bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Enregistrer
             </button>
