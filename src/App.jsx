@@ -95,7 +95,7 @@ const SKIPPED_DEPENDENCIES = new Set([
 
 // Outils de build et cœur React : ignorés sans avertissement (ils ne sont pas des fonctionnalités perdues).
 const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
-const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler|worklets)$)/;
+const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler|worklets)$)/;
 
 const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
 
@@ -1479,6 +1479,8 @@ function collectCdnPackages(rawFiles) {
   for (const [path, code] of Object.entries(rawFiles)) {
     if (!/\.(jsx?|tsx?)$/.test(path)) continue;
     for (const match of code.matchAll(CDN_IMPORT_PATTERN)) {
+      // Paquets exclus (TensorFlow, natifs) : pas de dépendance, ils deviennent des mocks.
+      if (SKIPPED_DEPENDENCIES.has(match[2]) || SKIPPED_DEPENDENCY_PATTERN.test(match[2])) continue;
       found[match[2]] = match[3];
     }
   }
