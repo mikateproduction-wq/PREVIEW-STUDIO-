@@ -515,6 +515,374 @@ export { expoConfig };
 export default Constants;
 `;
 
+const ASYNC_STORAGE_MOCK = `const PREFIX = 'rnas:';
+const memory = {};
+
+function getStore() {
+  try {
+    return window.localStorage;
+  } catch (error) {
+    return null;
+  }
+}
+
+function rawGet(key) {
+  const store = getStore();
+  try {
+    if (store) return store.getItem(PREFIX + key);
+  } catch (error) {}
+  return Object.prototype.hasOwnProperty.call(memory, key) ? memory[key] : null;
+}
+
+function rawSet(key, value) {
+  const store = getStore();
+  try {
+    if (store) {
+      store.setItem(PREFIX + key, value);
+      return;
+    }
+  } catch (error) {}
+  memory[key] = value;
+}
+
+function rawRemove(key) {
+  const store = getStore();
+  try {
+    if (store) store.removeItem(PREFIX + key);
+  } catch (error) {}
+  delete memory[key];
+}
+
+function rawKeys() {
+  const store = getStore();
+  try {
+    if (store) {
+      const keys = [];
+      for (let i = 0; i < store.length; i += 1) {
+        const name = store.key(i);
+        if (name && name.indexOf(PREFIX) === 0) keys.push(name.slice(PREFIX.length));
+      }
+      return keys;
+    }
+  } catch (error) {}
+  return Object.keys(memory);
+}
+
+function rawClear() {
+  rawKeys().forEach((key) => rawRemove(key));
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
+}
+
+export const AsyncStorage = {
+  getItem: function (key) {
+    return Promise.resolve(rawGet(String(key)));
+  },
+  setItem: function (key, value) {
+    rawSet(String(key), String(value));
+    return Promise.resolve(null);
+  },
+  removeItem: function (key) {
+    rawRemove(String(key));
+    return Promise.resolve(null);
+  },
+  clear: function () {
+    rawClear();
+    return Promise.resolve(null);
+  },
+  getAllKeys: function () {
+    return Promise.resolve(rawKeys());
+  },
+  multiGet: function (keys) {
+    return Promise.resolve(keys.map(function (key) {
+      return [key, rawGet(String(key))];
+    }));
+  },
+  multiSet: function (pairs) {
+    pairs.forEach(function (pair) {
+      rawSet(String(pair[0]), String(pair[1]));
+    });
+    return Promise.resolve(null);
+  },
+  multiRemove: function (keys) {
+    keys.forEach(function (key) {
+      rawRemove(String(key));
+    });
+    return Promise.resolve(null);
+  },
+  mergeItem: function (key, value) {
+    const current = parseJson(rawGet(String(key))) || {};
+    const next = Object.assign({}, current, parseJson(String(value)) || {});
+    rawSet(String(key), JSON.stringify(next));
+    return Promise.resolve(null);
+  },
+};
+
+export const getItem = AsyncStorage.getItem;
+export const setItem = AsyncStorage.setItem;
+export const removeItem = AsyncStorage.removeItem;
+export const clear = AsyncStorage.clear;
+export const getAllKeys = AsyncStorage.getAllKeys;
+export const multiGet = AsyncStorage.multiGet;
+export const multiSet = AsyncStorage.multiSet;
+export const multiRemove = AsyncStorage.multiRemove;
+export const mergeItem = AsyncStorage.mergeItem;
+
+export default AsyncStorage;
+`;
+
+const EXPO_SECURE_STORE_MOCK = `const PREFIX = 'expo-secure:';
+const memory = {};
+
+function getStore() {
+  try {
+    return window.localStorage;
+  } catch (error) {
+    return null;
+  }
+}
+
+function storeGet(key) {
+  const store = getStore();
+  try {
+    if (store) return store.getItem(PREFIX + key);
+  } catch (error) {}
+  return Object.prototype.hasOwnProperty.call(memory, key) ? memory[key] : null;
+}
+
+function storeSet(key, value) {
+  const store = getStore();
+  try {
+    if (store) {
+      store.setItem(PREFIX + key, value);
+      return;
+    }
+  } catch (error) {}
+  memory[key] = value;
+}
+
+function storeDelete(key) {
+  const store = getStore();
+  try {
+    if (store) store.removeItem(PREFIX + key);
+  } catch (error) {}
+  delete memory[key];
+}
+
+export const AFTER_FIRST_UNLOCK = 'AFTER_FIRST_UNLOCK';
+export const AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY = 'AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY';
+export const ALWAYS = 'ALWAYS';
+export const ALWAYS_THIS_DEVICE_ONLY = 'ALWAYS_THIS_DEVICE_ONLY';
+export const WHEN_PASSCODE_SET_THIS_DEVICE_ONLY = 'WHEN_PASSCODE_SET_THIS_DEVICE_ONLY';
+export const WHEN_UNLOCKED = 'WHEN_UNLOCKED';
+export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 'WHEN_UNLOCKED_THIS_DEVICE_ONLY';
+
+export function isAvailableAsync() {
+  return Promise.resolve(true);
+}
+
+export function getItemAsync(key) {
+  return Promise.resolve(storeGet(String(key)));
+}
+
+export function setItemAsync(key, value) {
+  storeSet(String(key), String(value));
+  return Promise.resolve();
+}
+
+export function deleteItemAsync(key) {
+  storeDelete(String(key));
+  return Promise.resolve();
+}
+
+export default { isAvailableAsync, getItemAsync, setItemAsync, deleteItemAsync };
+`;
+
+const EXPO_IMAGE_MOCK = `import React from 'react';
+import { Image as RNWImage } from 'react-native-web';
+
+const RESIZE_MODES = { cover: 'cover', contain: 'contain', fill: 'stretch', none: 'center', 'scale-down': 'contain' };
+
+function resolveSource(source) {
+  if (typeof source === 'string') return { uri: source };
+  if (source && typeof source === 'object' && 'uri' in source) return source;
+  return { uri: '' };
+}
+
+export function Image(props) {
+  return React.createElement(RNWImage, {
+    source: resolveSource(props.source),
+    style: props.style,
+    resizeMode: RESIZE_MODES[props.contentFit] || 'cover',
+    onLoad: props.onLoad,
+    onError: props.onError,
+    accessibilityLabel: props.accessibilityLabel,
+    testID: props.testID,
+  });
+}
+
+export default Image;
+`;
+
+const EXPO_FONT_MOCK = `export function useFonts() {
+  return [true, null];
+}
+
+export function loadAsync() {
+  return Promise.resolve();
+}
+
+export function isLoaded() {
+  return true;
+}
+
+export function isLoading() {
+  return false;
+}
+
+export function processFontFamily(name) {
+  return name;
+}
+
+export default { useFonts, loadAsync, isLoaded, isLoading, processFontFamily };
+`;
+
+const EXPO_SPLASH_SCREEN_MOCK = `export function preventAutoHideAsync() {
+  return Promise.resolve(true);
+}
+
+export function hideAsync() {
+  return Promise.resolve(true);
+}
+
+export function setOptions() {}
+
+export default { preventAutoHideAsync, hideAsync, setOptions };
+`;
+
+const EXPO_LINKING_MOCK = `export function openURL(url) {
+  try {
+    window.open(String(url), '_blank', 'noopener');
+  } catch (error) {}
+  return Promise.resolve(true);
+}
+
+export function canOpenURL() {
+  return Promise.resolve(true);
+}
+
+export function openSettings() {
+  return Promise.resolve();
+}
+
+export function createURL(path) {
+  return window.location.origin + '/' + String(path || '').replace(/^[/]+/, '');
+}
+
+export function useURL() {
+  return null;
+}
+
+export default { openURL, canOpenURL, openSettings, createURL, useURL };
+`;
+
+const EXPO_CLIPBOARD_MOCK = `export function setStringAsync(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(String(text)).then(function () {
+        return true;
+      }, function () {
+        return false;
+      });
+    }
+  } catch (error) {}
+  return Promise.resolve(false);
+}
+
+export function getStringAsync() {
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      return navigator.clipboard.readText().then(function (text) {
+        return text;
+      }, function () {
+        return '';
+      });
+    }
+  } catch (error) {}
+  return Promise.resolve('');
+}
+
+export default { setStringAsync, getStringAsync };
+`;
+
+const EXPO_WEB_BROWSER_MOCK = `export const WebBrowserResultType = { CANCEL: 'cancel', DISMISS: 'dismiss', OPENED: 'opened', LOCKED: 'locked' };
+
+export function openBrowserAsync(url) {
+  try {
+    window.open(String(url), '_blank', 'noopener');
+  } catch (error) {}
+  return Promise.resolve({ type: WebBrowserResultType.OPENED });
+}
+
+export function openAuthSessionAsync() {
+  return Promise.resolve({ type: WebBrowserResultType.CANCEL });
+}
+
+export function dismissBrowser() {
+  return Promise.resolve({ type: WebBrowserResultType.DISMISS });
+}
+
+export default { WebBrowserResultType, openBrowserAsync, openAuthSessionAsync, dismissBrowser };
+`;
+
+// Mock générique : utilisé pour tout paquet Expo / React Native exclu sans mock dédié.
+// Les composants (majuscule) deviennent des conteneurs transparents, les hooks renvoient [true, null],
+// les fonctions renvoient undefined (ou une Promise pour les *Async), et le default est un proxy tolérant.
+const GENERIC_MOCK_HEADER = `import React from 'react';
+
+function __passthrough(props) {
+  return React.createElement('div', { style: { display: 'contents' } }, props && props.children);
+}
+
+function __noop() {
+  return undefined;
+}
+
+function __asyncNoop() {
+  return Promise.resolve(undefined);
+}
+
+function __hookNoop() {
+  return [true, null];
+}
+
+const __generic = new Proxy(__passthrough, {
+  get: function (target, key) {
+    if (key in target) return target[key];
+    if (typeof key === 'symbol') return undefined;
+    return __noop;
+  },
+});
+`;
+
+function buildGenericModule(names) {
+  const lines = names
+    .filter((name) => VIRTUAL_IDENTIFIER.test(name) && name !== 'default')
+    .map((name) => {
+      if (/^use[A-Z]/.test(name)) return `export function ${name}() { return __hookNoop(); }`;
+      if (/^[A-Z]/.test(name)) return `export const ${name} = __passthrough;`;
+      if (/Async$/.test(name)) return `export const ${name} = __asyncNoop;`;
+      return `export const ${name} = __noop;`;
+    });
+  return `${GENERIC_MOCK_HEADER}\n${lines.join('\n')}\nexport default __generic;\n`;
+}
+
 /** Modules natifs remplacés par des mocks web. Chaque import est réécrit vers le fichier mock. */
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
@@ -528,17 +896,65 @@ const VIRTUAL_MODULES = [
   { pattern: 'react-native-svg', file: '__svg.js', build: () => SVG_MOCK },
   { pattern: 'expo-blur', file: '__blur.js', build: () => BLUR_MOCK },
   { pattern: 'expo-constants', file: '__constants.js', build: () => CONSTANTS_MOCK },
+  { pattern: '@react-native-async-storage/async-storage', file: '__async_storage.js', build: () => ASYNC_STORAGE_MOCK },
+  { pattern: 'expo-secure-store', file: '__secure_store.js', build: () => EXPO_SECURE_STORE_MOCK },
+  { pattern: 'expo-image', file: '__expo_image.js', build: () => EXPO_IMAGE_MOCK },
+  { pattern: 'expo-font', file: '__expo_font.js', build: () => EXPO_FONT_MOCK },
+  { pattern: 'expo-splash-screen', file: '__splash_screen.js', build: () => EXPO_SPLASH_SCREEN_MOCK },
+  { pattern: 'expo-linking', file: '__linking.js', build: () => EXPO_LINKING_MOCK },
+  { pattern: 'expo-clipboard', file: '__clipboard.js', build: () => EXPO_CLIPBOARD_MOCK },
+  { pattern: 'expo-web-browser', file: '__web_browser.js', build: () => EXPO_WEB_BROWSER_MOCK },
 ];
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Capture le specifier exact (avec sous-chemin éventuel) d'un module mocké.
-const VIRTUAL_IMPORT_PATTERN = new RegExp(
-  `(['"])(${VIRTUAL_MODULES.map((module) => escapeRegex(module.pattern)).join('|')})(?:/[^'"]*)?\\1`,
-  'g',
-);
+// Motif d'import d'un module mocké (specifier exact, sous-chemin éventuel capturé dans le groupe 2).
+function buildModuleImportPattern(modules) {
+  return new RegExp(
+    `(['"])(${modules.map((module) => escapeRegex(module.pattern)).join('|')})(?:/[^'"]*)?\\1`,
+    'g',
+  );
+}
+
+const CORE_PACKAGES = new Set([
+  'react',
+  'react-dom',
+  'react-native',
+  'react-native-web',
+  'next',
+  'vite',
+  'typescript',
+  'tailwindcss',
+  'postcss',
+  'autoprefixer',
+]);
+
+const IMPORT_SPECIFIER_PATTERN = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\(\s*)(['"])([^'"\n]+)\1/g;
+
+/** Nom du paquet npm d'un specifier (gère les scopes @scope/nom et les sous-chemins). */
+function packageName(specifier) {
+  const parts = specifier.split('/');
+  return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+}
+
+/**
+ * Paquets importés par le projet, exclus de npm et sans mock dédié : un mock générique sera généré.
+ * Les paquets cœur (react, react-dom, react-native-web…) ne sont jamais concernés.
+ */
+function collectExcludedImports(rawFiles, dedicatedPatterns) {
+  const found = new Set();
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (!/\.(jsx?|tsx?)$/.test(path)) continue;
+    for (const match of code.matchAll(IMPORT_SPECIFIER_PATTERN)) {
+      const name = packageName(match[2]);
+      if (CORE_PACKAGES.has(name) || dedicatedPatterns.includes(name)) continue;
+      if (SKIPPED_DEPENDENCIES.has(name) || SKIPPED_DEPENDENCY_PATTERN.test(name)) found.add(name);
+    }
+  }
+  return [...found];
+}
 
 function usesModule(rawFiles, pattern) {
   const specifier = new RegExp(`(['"])${escapeRegex(pattern)}(?:/[^'"]*)?\\1`);
@@ -822,12 +1238,13 @@ function rewriteAliasImports(code, filePath, rawFiles) {
   });
 }
 
-function rewriteSource(code, isExpo, filePath, rawFiles) {
+function rewriteSource(code, isExpo, filePath, rawFiles, modules) {
   // Alias @/ et ~/ d'abord, puis modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
+  const importPattern = buildModuleImportPattern(modules);
   let output = rewriteAliasImports(code, filePath, rawFiles).replace(
-    VIRTUAL_IMPORT_PATTERN,
+    importPattern,
     (_, quote, specifier) => {
-      const target = VIRTUAL_MODULES.find((module) => module.pattern === specifier).file;
+      const target = modules.find((module) => module.pattern === specifier).file;
       return `${quote}${relativeToRoot(filePath, target)}${quote}`;
     },
   );
@@ -897,6 +1314,23 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   }
   // react-native-web est requis dès que l'app est Expo/RN ou utilise un mock qui s'appuie dessus.
   if (isExpo || usedVirtual.length > 0) dependencies['react-native-web'] = '0.19.13';
+
+  // Paquets exclus sans mock dédié : mock générique automatique pour éviter tout DependencyNotFoundError.
+  const excludedPackages = collectExcludedImports(
+    rawFiles,
+    VIRTUAL_MODULES.map((module) => module.pattern),
+  );
+  const genericModules = excludedPackages.map((name) => ({
+    pattern: name,
+    file: `__mock_${name.replace(/[^A-Za-z0-9]+/g, '_')}.js`,
+    build: buildGenericModule,
+  }));
+  const activeModules = [...usedVirtual, ...genericModules];
+  if (genericModules.length > 0) {
+    warnings.push(
+      `Modules sans mock dédié remplacés par un mock générique (fonctionnalités natives non simulées) : ${excludedPackages.join(', ')}.`,
+    );
+  }
   if (skipped.length > 0) {
     warnings.push(`Dépendances non compatibles avec le web ignorées : ${skipped.join(', ')}.`);
   }
@@ -932,9 +1366,11 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   const sandpackFiles = {};
   for (const [path, code] of Object.entries(rawFiles)) {
     if (path === 'package.json') continue;
-    sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo, path, rawFiles), envVars) };
+    sandpackFiles[`/${path}`] = {
+      code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules), envVars),
+    };
   }
-  for (const virtualModule of usedVirtual) {
+  for (const virtualModule of activeModules) {
     const names = collectNamedImports(rawFiles, virtualModule.pattern);
     sandpackFiles[`/${virtualModule.file}`] = { code: virtualModule.build(names) };
   }
