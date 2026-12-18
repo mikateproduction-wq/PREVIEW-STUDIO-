@@ -1255,6 +1255,12 @@ function rewriteSource(code, isExpo, filePath, rawFiles, modules) {
   return output.replace(/^[^\n]*\b(?:registerRootComponent|AppRegistry\.registerComponent)\s*\([^\n]*$/gm, '');
 }
 
+// Globales attendues par le code React Native, définies avant tout autre module du projet.
+const GLOBALS_SHIM = `globalThis.__DEV__ = false;
+if (typeof window !== 'undefined') window.__DEV__ = false;
+globalThis.global = globalThis;
+`;
+
 function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   const warnings = [...baseWarnings];
 
@@ -1375,7 +1381,11 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
     sandpackFiles[`/${virtualModule.file}`] = { code: virtualModule.build(names) };
   }
 
-  // Variables d'environnement : fichier .env virtuel + shim process.env importé en premier.
+  // Globales React Native : importées en premier (les import ESM sont hissés, une instruction inline arriverait trop tard).
+  sandpackFiles['/__globals.js'] = { code: GLOBALS_SHIM };
+  const globalsImport = "import './__globals.js';\n";
+
+  // Variables d'environnement : fichier .env virtuel + shim process.env importé juste après les globales.
   const envKeys = Object.keys(envVars);
   const envImport = envKeys.length > 0 ? "import './__env.js';\n" : '';
   if (envKeys.length > 0) {
@@ -1383,17 +1393,18 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
       code: `${envKeys.map((key) => `${key}=${envVars[key]}`).join('\n')}\n`,
     };
     sandpackFiles['/__env.js'] = {
-      code: `globalThis.process = globalThis.process ?? {};
+      code: `${GLOBALS_SHIM}globalThis.process = globalThis.process ?? {};
 globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringify(envVars)} };
 `,
     };
   }
 
+  const bootImports = `${globalsImport}${envImport}`;
   let entry;
   if (entryPath) {
     entry = `/${indexFile}`;
     sandpackFiles[entry] = {
-      code: `${envImport}${cssImport}import React from 'react';
+      code: `${bootImports}${cssImport}import React from 'react';
 import { createRoot } from 'react-dom/client';
 import * as AppModule from './${stripExtension(entryPath)}';
 
@@ -1408,13 +1419,11 @@ createRoot(document.getElementById('root')).render(
     };
   } else if (ROOT_INDEX_FILES.includes(mainPath)) {
     entry = `/${mainPath}`;
-    if (envImport) {
-      sandpackFiles[entry] = { code: `${envImport}${sandpackFiles[entry].code}` };
-    }
+    sandpackFiles[entry] = { code: `${bootImports}${sandpackFiles[entry].code}` };
   } else {
     entry = `/${indexFile}`;
     sandpackFiles[entry] = {
-      code: `${envImport}${cssImport}import './${stripExtension(mainPath)}';\n`,
+      code: `${bootImports}${cssImport}import './${stripExtension(mainPath)}';\n`,
     };
   }
 
