@@ -904,6 +904,7 @@ const VIRTUAL_MODULES = [
   { pattern: 'expo-linking', file: '__linking.js', build: () => EXPO_LINKING_MOCK },
   { pattern: 'expo-clipboard', file: '__clipboard.js', build: () => EXPO_CLIPBOARD_MOCK },
   { pattern: 'expo-web-browser', file: '__web_browser.js', build: () => EXPO_WEB_BROWSER_MOCK },
+  { pattern: 'expo-notifications', file: '__notifications.js', build: () => EXPO_NOTIFICATIONS_MOCK },
 ];
 
 function escapeRegex(value) {
@@ -976,6 +977,20 @@ function collectNamedImports(rawFiles, pattern) {
       for (const part of match[1].split(',')) {
         const name = part.trim().split(/\s+as\s+/)[0];
         if (VIRTUAL_IDENTIFIER.test(name)) names.add(name);
+      }
+    }
+  }
+  // Imports en espace de noms (import * as X from ...) : chaque membre accédé X.membre devient un export.
+  const namespace = new RegExp(
+    `import\\s*\\*\\s*as\\s+([A-Za-z_$][\\w$]*)\\s+from\\s*(['"])${escapeRegex(pattern)}(?:/[^'"]*)?\\2`,
+    'g',
+  );
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (!/\.(jsx?|tsx?)$/.test(path)) continue;
+    for (const match of code.matchAll(namespace)) {
+      const local = escapeRegex(match[1]);
+      for (const access of code.matchAll(new RegExp(`\\b${local}\\.([A-Za-z_$][\\w$]*)`, 'g'))) {
+        if (access[1] !== 'default' && VIRTUAL_IDENTIFIER.test(access[1])) names.add(access[1]);
       }
     }
   }
@@ -1254,6 +1269,161 @@ function rewriteSource(code, isExpo, filePath, rawFiles, modules) {
   // Retire les points d'entrée natifs (registerRootComponent / AppRegistry) : le rendu est piloté par l'index généré.
   return output.replace(/^[^\n]*\b(?:registerRootComponent|AppRegistry\.registerComponent)\s*\([^\n]*$/gm, '');
 }
+
+const EXPO_NOTIFICATIONS_MOCK = `export const AndroidImportance = { UNKNOWN: 0, UNSPECIFIED: 0, NONE: 1, MIN: 2, LOW: 3, DEFAULT: 4, HIGH: 5, MAX: 5 };
+export const AndroidNotificationPriority = { DEFAULT: 'default', HIGH: 'high', LOW: 'low', MAX: 'max', MIN: 'min' };
+export const PermissionStatus = { GRANTED: 'granted', DENIED: 'denied', UNDETERMINED: 'undetermined' };
+
+function permission() {
+  return { status: 'granted', granted: true, canAskAgain: true, expires: 'never' };
+}
+
+let notificationSequence = 0;
+let notificationHandler = null;
+
+export function setNotificationHandler(handler) {
+  notificationHandler = handler;
+  return undefined;
+}
+
+export function getNotificationHandler() {
+  return notificationHandler;
+}
+
+export function getPermissionsAsync() {
+  return Promise.resolve(permission());
+}
+
+export function requestPermissionsAsync() {
+  return Promise.resolve(permission());
+}
+
+export function scheduleNotificationAsync() {
+  notificationSequence += 1;
+  return Promise.resolve('preview-notification-' + notificationSequence);
+}
+
+export function cancelScheduledNotificationAsync() {
+  return Promise.resolve();
+}
+
+export function cancelAllScheduledNotificationsAsync() {
+  return Promise.resolve();
+}
+
+export function getAllScheduledNotificationsAsync() {
+  return Promise.resolve([]);
+}
+
+export function getNextTriggerDateAsync() {
+  return Promise.resolve(null);
+}
+
+export function getPresentedNotificationsAsync() {
+  return Promise.resolve([]);
+}
+
+export function dismissNotificationAsync() {
+  return Promise.resolve();
+}
+
+export function dismissAllNotificationsAsync() {
+  return Promise.resolve();
+}
+
+export function addNotificationReceivedListener() {
+  return { remove: function () {} };
+}
+
+export function addNotificationResponseReceivedListener() {
+  return { remove: function () {} };
+}
+
+export function removeNotificationSubscription() {}
+
+export function getLastNotificationResponse() {
+  return null;
+}
+
+export function getLastNotificationResponseAsync() {
+  return Promise.resolve(null);
+}
+
+export function setNotificationChannelAsync(id, channel) {
+  return Promise.resolve(Object.assign({ id: id }, channel || {}));
+}
+
+export function deleteNotificationChannelAsync() {
+  return Promise.resolve();
+}
+
+export function getNotificationChannelsAsync() {
+  return Promise.resolve([]);
+}
+
+export function setBadgeCountAsync() {
+  return Promise.resolve(true);
+}
+
+export function getBadgeCountAsync() {
+  return Promise.resolve(0);
+}
+
+export function getExpoPushTokenAsync() {
+  return Promise.resolve({ type: 'expo', data: 'ExponentPushToken[preview]' });
+}
+
+export function getDevicePushTokenAsync() {
+  return Promise.resolve({ type: 'web', data: '' });
+}
+
+export function registerTaskAsync() {
+  return Promise.resolve();
+}
+
+export function unregisterTaskAsync() {
+  return Promise.resolve();
+}
+
+export function useLastNotificationResponse() {
+  return null;
+}
+
+const Notifications = {
+  AndroidImportance: AndroidImportance,
+  AndroidNotificationPriority: AndroidNotificationPriority,
+  PermissionStatus: PermissionStatus,
+  setNotificationHandler: setNotificationHandler,
+  getNotificationHandler: getNotificationHandler,
+  getPermissionsAsync: getPermissionsAsync,
+  requestPermissionsAsync: requestPermissionsAsync,
+  scheduleNotificationAsync: scheduleNotificationAsync,
+  cancelScheduledNotificationAsync: cancelScheduledNotificationAsync,
+  cancelAllScheduledNotificationsAsync: cancelAllScheduledNotificationsAsync,
+  getAllScheduledNotificationsAsync: getAllScheduledNotificationsAsync,
+  getNextTriggerDateAsync: getNextTriggerDateAsync,
+  getPresentedNotificationsAsync: getPresentedNotificationsAsync,
+  dismissNotificationAsync: dismissNotificationAsync,
+  dismissAllNotificationsAsync: dismissAllNotificationsAsync,
+  addNotificationReceivedListener: addNotificationReceivedListener,
+  addNotificationResponseReceivedListener: addNotificationResponseReceivedListener,
+  removeNotificationSubscription: removeNotificationSubscription,
+  getLastNotificationResponse: getLastNotificationResponse,
+  getLastNotificationResponseAsync: getLastNotificationResponseAsync,
+  setNotificationChannelAsync: setNotificationChannelAsync,
+  deleteNotificationChannelAsync: deleteNotificationChannelAsync,
+  getNotificationChannelsAsync: getNotificationChannelsAsync,
+  setBadgeCountAsync: setBadgeCountAsync,
+  getBadgeCountAsync: getBadgeCountAsync,
+  getExpoPushTokenAsync: getExpoPushTokenAsync,
+  getDevicePushTokenAsync: getDevicePushTokenAsync,
+  registerTaskAsync: registerTaskAsync,
+  unregisterTaskAsync: unregisterTaskAsync,
+  useLastNotificationResponse: useLastNotificationResponse,
+};
+
+export default Notifications;
+`;
 
 // Error boundary de l'aperçu : affiche le message et la pile au lieu d'un écran blanc.
 const PREVIEW_ERROR_BOUNDARY = `class PreviewErrorBoundary extends React.Component {
