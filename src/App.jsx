@@ -46,6 +46,9 @@ const IGNORED_SEGMENTS = new Set([
 const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|tailwind\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
 
 const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt|svg)$/i;
+const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp)$/i;
+const MAX_IMAGE_BYTES = 300 * 1024;
+const MAX_ASSETS = 60;
 
 const ENTRY_CANDIDATES = [
   'src/App.tsx', 'src/App.jsx', 'src/App.ts', 'src/App.js',
@@ -121,8 +124,8 @@ class ImportError extends Error {
 function isIgnoredPath(path) {
   if (path.split('/').some((segment) => IGNORED_SEGMENTS.has(segment))) return true;
   if (IGNORED_FILE_PATTERN.test(path)) return true;
-  // Seuls les fichiers texte sont conservés : images, vidéos, polices et binaires sont ignorés.
-  return !TEXT_FILE_PATTERN.test(path);
+  // Fichiers texte et images (png, jpg, webp) conservés ; vidéos, polices et autres binaires ignorés.
+  return !TEXT_FILE_PATTERN.test(path) && !IMAGE_FILE_PATTERN.test(path);
 }
 
 /**
@@ -267,6 +270,15 @@ function buildIconModule(names) {
     .map((name) => `export const ${name} = makeIcon('${name}');`)
     .join('\n');
   return `${ICON_MODULE_HEADER}\n${exportLines}\nexport default makeIcon('Icon');\n`;
+}
+
+/** lucide-react-native est servi par lucide-react (vraies icônes SVG). Une icône absente retombe sur une lettre. */
+function buildLucideModule(names) {
+  const exportLines = names
+    .filter((name) => VIRTUAL_IDENTIFIER.test(name))
+    .map((name) => `export const ${name} = Lucide.${name} ?? makeIcon('${name}');`)
+    .join('\n');
+  return `${ICON_MODULE_HEADER}import * as Lucide from 'lucide-react';\n${exportLines}\nexport default Lucide;\n`;
 }
 
 const SAFE_AREA_MOCK = `import React from 'react';
@@ -891,7 +903,7 @@ const VIRTUAL_MODULES = [
   { pattern: 'expo-status-bar', file: '__status_bar.js', build: () => STATUS_BAR_MOCK },
   { pattern: 'expo-haptics', file: '__haptics.js', build: () => HAPTICS_MOCK },
   { pattern: '@expo/vector-icons', file: '__vector_icons.js', build: buildIconModule },
-  { pattern: 'lucide-react-native', file: '__lucide_icons.js', build: buildIconModule },
+  { pattern: 'lucide-react-native', file: '__lucide_icons.js', build: buildLucideModule },
   { pattern: 'react-native-reanimated', file: '__reanimated.js', build: () => REANIMATED_MOCK },
   { pattern: 'react-native-svg', file: '__svg.js', build: () => SVG_MOCK },
   { pattern: 'expo-blur', file: '__blur.js', build: () => BLUR_MOCK },
@@ -996,6 +1008,16 @@ function collectNamedImports(rawFiles, pattern) {
     }
   }
   return [...names];
+}
+
+const ROUTE_EXCLUDE_PATTERN = /(^|\/)(_layout|\+not-found|\+html)\.[jt]sx?$|(^|\/)api\//;
+
+/** Écrans disponibles dans app/ (hors layouts, +not-found et routes API), pour le sélecteur d'aperçu. */
+function listRoutes(rawFiles) {
+  return Object.keys(rawFiles)
+    .filter((path) => /^app\/.+\.(tsx|jsx|ts|js)$/.test(path) && !ROUTE_EXCLUDE_PATTERN.test(path.slice(4)))
+    .sort((a, b) => a.localeCompare(b))
+    .map((path) => ({ path, label: path.slice(4).replace(/\.(tsx|jsx|ts|js)$/, '') }));
 }
 
 /**
@@ -1121,6 +1143,22 @@ async function githubJson(url) {
  * Imports : ZIP et GitHub
  * ========================================================================== */
 
+const MIME_BY_EXTENSION = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+
+function imageMime(path) {
+  const extension = path.split('.').pop().toLowerCase();
+  return MIME_BY_EXTENSION[extension] || 'application/octet-stream';
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 async function importFromGithub(input, onStatus) {
   const parsed = parseGithubUrl(input);
   if (!parsed) {
@@ -1148,8 +1186,12 @@ async function importFromGithub(input, onStatus) {
     );
   }
 
-  const blobPaths = tree.tree
-    .filter((node) => node.type === 'blob' && !isIgnoredPath(node.path) && (node.size ?? 0) <= MAX_FILE_BYTES)
+  const blobNodes = tree.tree.filter((node) => node.type === 'blob' && !isIgnoredPath(node.path));
+  const blobPaths = blobNodes
+    .filter((node) => !IMAGE_FILE_PATTERN.test(node.path) && (node.size ?? 0) <= MAX_FILE_BYTES)
+    .map((node) => node.path);
+  const imagePaths = blobNodes
+    .filter((node) => IMAGE_FILE_PATTERN.test(node.path) && (node.size ?? 0) <= MAX_IMAGE_BYTES)
     .map((node) => node.path);
 
   const rawUrl = (path) =>
@@ -1193,6 +1235,23 @@ async function importFromGithub(input, onStatus) {
       }),
     );
   }
+
+  // Images locales (≤ 300 Ko) : converties en Data URL et stockées comme des fichiers du projet.
+  const assetKeys = scopePaths(imagePaths, appRoot).slice(0, MAX_ASSETS);
+  await Promise.all(
+    assetKeys.map(async (key) => {
+      try {
+        const encodedPath = `${appRoot}${key}`.split('/').map(encodeURIComponent).join('/');
+        const response = await fetch(`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${encodedPath}`);
+        if (response.ok) {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          files[key] = `data:${imageMime(key)};base64,${bytesToBase64(bytes)}`;
+        }
+      } catch {
+        // Image ponctuellement indisponible : ignorée sans bloquer l'import.
+      }
+    }),
+  );
 
   return {
     files,
@@ -1254,10 +1313,48 @@ function rewriteAliasImports(code, filePath, rawFiles) {
   });
 }
 
-function rewriteSource(code, isExpo, filePath, rawFiles, modules) {
+const ASSET_REQUIRE_PATTERN = /\brequire\(\s*(['"])((?:[@~]\/|\.{1,2}\/)[^'"]+\.(?:png|jpe?g|webp))\1\s*\)/gi;
+const ASSET_IMPORT_PATTERN = /(\bfrom\s*|\bimport\s+)(['"])((?:[@~]\/|\.{1,2}\/)[^'"]+\.(?:png|jpe?g|webp))\2/gi;
+
+/** Chemin normalisé (sans préfixe) d'un specifier relatif depuis un fichier source. */
+function joinRelative(fromFile, specifier) {
+  const parts = fromFile.split('/').slice(0, -1);
+  for (const segment of specifier.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') parts.pop();
+    else parts.push(segment);
+  }
+  return parts.join('/');
+}
+
+function assetModuleFor(filePath, specifier, assetModuleOf) {
+  let target;
+  if (specifier.startsWith('@/') || specifier.startsWith('~/')) {
+    const base = specifier.slice(2);
+    target = ['', 'src/'].map((root) => `${root}${base}`).find((path) => assetModuleOf[path] !== undefined);
+  } else {
+    target = joinRelative(filePath, specifier);
+  }
+  return target ? assetModuleOf[target] ?? null : null;
+}
+
+/** Réécrit require('x.png') en module image (valeur par défaut = Data URL) et import logo from 'x.png'. */
+function rewriteAssetImports(code, filePath, assetModuleOf) {
+  return code
+    .replace(ASSET_REQUIRE_PATTERN, (match, quote, specifier) => {
+      const file = assetModuleFor(filePath, specifier, assetModuleOf);
+      return file ? `(require(${quote}${relativeToRoot(filePath, file)}${quote}).default)` : match;
+    })
+    .replace(ASSET_IMPORT_PATTERN, (match, prefix, quote, specifier) => {
+      const file = assetModuleFor(filePath, specifier, assetModuleOf);
+      return file ? `${prefix}${quote}${relativeToRoot(filePath, file)}${quote}` : match;
+    });
+}
+
+function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf) {
   // Alias @/ et ~/ d'abord, puis modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
   const importPattern = buildModuleImportPattern(modules);
-  let output = rewriteAliasImports(code, filePath, rawFiles).replace(
+  let output = rewriteAliasImports(rewriteAssetImports(code, filePath, assetModuleOf), filePath, rawFiles).replace(
     importPattern,
     (_, quote, specifier) => {
       const target = modules.find((module) => module.pattern === specifier).file;
@@ -1653,7 +1750,7 @@ globalThis.__previewContextDefault = function () {
 };
 `;
 
-function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
+function buildProject(rawFiles, label, baseWarnings = [], envVars = {}, routeOverride = null) {
   const warnings = [...baseWarnings];
 
   if (Object.keys(rawFiles).length === 0) {
@@ -1712,6 +1809,9 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   }
   // react-native-web est requis dès que l'app est Expo/RN ou utilise un mock qui s'appuie dessus.
   if (isExpo || usedVirtual.length > 0) dependencies['react-native-web'] = '0.19.13';
+  if (usedVirtual.some((virtualModule) => virtualModule.pattern === 'lucide-react-native')) {
+    dependencies['lucide-react'] = '0.460.0';
+  }
 
   // Paquets exclus sans mock dédié : mock générique automatique pour éviter tout DependencyNotFoundError.
   const excludedPackages = collectExcludedImports(
@@ -1734,6 +1834,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   }
 
   const entryPath =
+    (isExpoRouter && routeOverride && rawFiles[routeOverride] !== undefined ? routeOverride : undefined) ??
     ENTRY_CANDIDATES.find((path) => rawFiles[path] !== undefined) ??
     (isExpoRouter ? findRouterEntry(rawFiles) : undefined);
   const mainPath = MAIN_CANDIDATES.find((path) => rawFiles[path] !== undefined);
@@ -1762,10 +1863,19 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   const cssImport = cssPath ? `import './${cssPath}';\n` : '';
 
   const sandpackFiles = {};
+  // Images : chaque fichier devient un module dont la valeur par défaut est la Data URL.
+  const assetModuleOf = {};
+  Object.keys(rawFiles)
+    .filter((path) => IMAGE_FILE_PATTERN.test(path))
+    .sort()
+    .forEach((path, index) => {
+      assetModuleOf[path] = `__asset_${index}.js`;
+      sandpackFiles[`/__asset_${index}.js`] = { code: `export default ${JSON.stringify(rawFiles[path])};\n` };
+    });
   for (const [path, code] of Object.entries(rawFiles)) {
-    if (path === 'package.json') continue;
+    if (path === 'package.json' || IMAGE_FILE_PATTERN.test(path)) continue;
     sandpackFiles[`/${path}`] = {
-      code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules), envVars),
+      code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules, assetModuleOf), envVars),
     };
   }
   for (const virtualModule of activeModules) {
@@ -1852,6 +1962,8 @@ createRoot(document.getElementById('root')).render(
 
   return {
     id: `${Date.now()}`,
+    routes: isExpoRouter ? listRoutes(rawFiles) : [],
+    activeRoute: entryPath,
     name: pkg.name || label,
     label,
     kind,
@@ -2072,6 +2184,7 @@ export default function App() {
   const [repoUrl, setRepoUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const [routeOverride, setRouteOverride] = useState(null);
   const [error, setError] = useState(null);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef(null);
@@ -2083,6 +2196,7 @@ export default function App() {
     try {
       const next = await task((message) => setStatus(message));
       setProject(next);
+      setRouteOverride(null);
       setView('preview');
     } catch (err) {
       console.error(err);
@@ -2121,16 +2235,23 @@ export default function App() {
       // Même logique que pour GitHub : dossier applicatif, puis priorité et limite.
       const appRoot = await resolveAppRoot(allPaths, readText);
       const scoped = scopePaths(allPaths, appRoot);
-      const selected = prioritize(scoped, MAX_FILES);
+      const textScoped = scoped.filter((path) => !IMAGE_FILE_PATTERN.test(path));
+      const imageKeys = scoped.filter((path) => IMAGE_FILE_PATTERN.test(path)).slice(0, MAX_ASSETS);
+      const selected = prioritize(textScoped, MAX_FILES);
       const warnings = [];
       if (appRoot) warnings.push(`Sous-dossier applicatif détecté : ${appRoot}`);
-      if (selected.length < scoped.length) warnings.push(`Projet tronqué à ${MAX_FILES} fichiers.`);
+      if (selected.length < textScoped.length) warnings.push(`Projet tronqué à ${MAX_FILES} fichiers.`);
 
       const files = {};
       for (const relPath of selected) {
         const bytes = await byPath[`${appRoot}${relPath}`].async('uint8array');
         if (bytes.byteLength > MAX_FILE_BYTES) continue;
         files[relPath] = new TextDecoder('utf-8').decode(bytes);
+      }
+      for (const relPath of imageKeys) {
+        const bytes = await byPath[`${appRoot}${relPath}`].async('uint8array');
+        if (bytes.byteLength > MAX_IMAGE_BYTES) continue;
+        files[relPath] = `data:${imageMime(relPath)};base64,${bytesToBase64(bytes)}`;
       }
 
       return buildProject(files, file.name.replace(/\.zip$/i, ''), warnings);
@@ -2171,8 +2292,8 @@ export default function App() {
 
   // Recompile le projet brut à chaque changement de variables : l'aperçu reflète toujours l'environnement courant.
   const compiled = useMemo(
-    () => (project ? buildProject(project.rawFiles, project.label, project.baseWarnings, envVars) : null),
-    [project, envVars],
+    () => (project ? buildProject(project.rawFiles, project.label, project.baseWarnings, envVars, routeOverride) : null),
+    [project, envVars, routeOverride],
   );
 
   const handleSaveEnv = (text) => {
@@ -2289,6 +2410,23 @@ export default function App() {
           )}
         </button>
 
+        {compiled && compiled.routes.length > 0 && (
+          <label className="flex items-center gap-2 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-300">
+            <span className="text-xs font-medium text-zinc-500">Écran</span>
+            <select
+              value={compiled.activeRoute ?? ''}
+              onChange={(event) => setRouteOverride(event.target.value)}
+              className="max-w-[220px] bg-transparent text-sm text-zinc-100 focus-visible:outline-none"
+            >
+              {compiled.routes.map((route) => (
+                <option key={route.path} value={route.path} className="bg-zinc-900">
+                  {route.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
         <div role="radiogroup" aria-label="Taille d'écran" className="flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 p-1">
           {Object.entries(DEVICES).map(([key, config]) => {
             const Icon = config.icon;
@@ -2392,7 +2530,7 @@ export default function App() {
       <main className="relative flex min-h-0 flex-1 flex-col">
         {compiled ? (
           <SandpackProvider
-            key={`${project.id}-${envRevision}`}
+            key={`${project.id}-${envRevision}-${routeOverride ?? ''}`}
             theme="dark"
             template={compiled.template}
             files={compiled.sandpackFiles}
