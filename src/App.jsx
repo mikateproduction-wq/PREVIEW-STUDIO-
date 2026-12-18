@@ -1255,6 +1255,54 @@ function rewriteSource(code, isExpo, filePath, rawFiles, modules) {
   return output.replace(/^[^\n]*\b(?:registerRootComponent|AppRegistry\.registerComponent)\s*\([^\n]*$/gm, '');
 }
 
+// Error boundary de l'aperçu : affiche le message et la pile au lieu d'un écran blanc.
+const PREVIEW_ERROR_BOUNDARY = `class PreviewErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null, componentStack: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error: error };
+  }
+
+  componentDidCatch(error, info) {
+    this.setState({ error: error, componentStack: info && info.componentStack ? info.componentStack : '' });
+  }
+
+  render() {
+    const error = this.state.error;
+    if (!error) return this.props.children;
+    const message = error && error.message ? error.message : String(error);
+    const stack = error && error.stack ? error.stack : '';
+    return (
+      <div style={{ minHeight: '100vh', boxSizing: 'border-box', padding: 16, background: '#0b0b0f', color: '#fecaca', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, lineHeight: 1.5, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+        <div style={{ color: '#f87171', fontWeight: 700, fontSize: 14, marginBottom: 8 }}>Erreur d'exécution dans l'aperçu</div>
+        <div style={{ color: '#ffffff', marginBottom: 12 }}>{message}</div>
+        <div style={{ color: '#fca5a5', marginBottom: 6 }}>Pile d'appel</div>
+        <div>{stack}</div>
+        <div style={{ color: '#fca5a5', margin: '12px 0 6px' }}>Composants</div>
+        <div>{this.state.componentStack}</div>
+      </div>
+    );
+  }
+}`;
+
+const PREVIEW_PROVIDER_NAMES = ['AuthProvider', 'ProfileProvider', 'ThemeProvider'];
+
+/** Détecte les Providers exportés nommément par le projet (ordre : Auth > Profile > Theme, du plus externe au plus interne). */
+function detectProviders(rawFiles) {
+  const found = [];
+  for (const name of PREVIEW_PROVIDER_NAMES) {
+    const declaration = new RegExp(`export\\s+(?:const|function|class)\\s+${name}\\b|export\\s*\\{[^}]*\\b${name}\\b`);
+    const exporter = Object.entries(rawFiles).find(
+      ([path, code]) => /\.(jsx?|tsx?)$/.test(path) && declaration.test(code),
+    );
+    if (exporter) found.push({ name, path: exporter[0] });
+  }
+  return found;
+}
+
 // Globales attendues par le code React Native, définies avant tout autre module du projet.
 const GLOBALS_SHIM = `globalThis.__DEV__ = false;
 if (typeof window !== 'undefined') window.__DEV__ = false;
@@ -1403,16 +1451,31 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
   let entry;
   if (entryPath) {
     entry = `/${indexFile}`;
+    const providers = detectProviders(rawFiles);
+    const providerImports = providers
+      .map((provider, index) => `import { ${provider.name} as PreviewProvider${index} } from './${stripExtension(provider.path)}';`)
+      .join('\n');
+    const providerList = providers.map((_, index) => `PreviewProvider${index}`).join(', ');
     sandpackFiles[entry] = {
       code: `${bootImports}${cssImport}import React from 'react';
 import { createRoot } from 'react-dom/client';
 import * as AppModule from './${stripExtension(entryPath)}';
+${providerImports}
 
 const App = AppModule.default ?? AppModule.App;
+const PREVIEW_PROVIDERS = [${providerList}];
+
+${PREVIEW_ERROR_BOUNDARY}
+
+function withProviders(node) {
+  return PREVIEW_PROVIDERS.reduceRight((child, Provider) => React.createElement(Provider, null, child), node);
+}
 
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <App />
+    <PreviewErrorBoundary>
+      {withProviders(<App />)}
+    </PreviewErrorBoundary>
   </React.StrictMode>
 );
 `,
