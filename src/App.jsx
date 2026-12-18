@@ -93,7 +93,7 @@ const SKIPPED_DEPENDENCIES = new Set([
   'expo-constants', '@expo/vector-icons', 'lucide-react-native',
 ]);
 
-const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler)$)/;
+const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler|worklets)$)/;
 
 const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
 
@@ -122,9 +122,11 @@ class ImportError extends Error {
  * Filtrage et utilitaires
  * ========================================================================== */
 
+const TEST_FILE_PATTERN = /\.(test|spec)\.[jt]sx?$|(^|\/)eslint\.config\.[cm]?js$/i;
+
 function isIgnoredPath(path) {
   if (path.split('/').some((segment) => IGNORED_SEGMENTS.has(segment))) return true;
-  if (IGNORED_FILE_PATTERN.test(path)) return true;
+  if (IGNORED_FILE_PATTERN.test(path) || TEST_FILE_PATTERN.test(path)) return true;
   // Fichiers texte et images (png, jpg, webp) conservés ; vidéos, polices et autres binaires ignorés.
   return !TEXT_FILE_PATTERN.test(path) && !IMAGE_FILE_PATTERN.test(path);
 }
@@ -1416,6 +1418,24 @@ function rewriteAliasImports(code, filePath, rawFiles) {
   });
 }
 
+// Imports depuis cdn.jsdelivr.net/npm/<paquet>@<version>/<chemin>(/+esm) : réécrits en imports npm.
+const CDN_IMPORT_PATTERN = /(['"])https:\/\/cdn\.jsdelivr\.net\/npm\/((?:@[^/@'"]+\/)?[^/@'"]+)@([^/'"]+)((?:\/[^'"]*?)?)(?:\/\+esm)?\1/g;
+
+function collectCdnPackages(rawFiles) {
+  const found = {};
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (!/\.(jsx?|tsx?)$/.test(path)) continue;
+    for (const match of code.matchAll(CDN_IMPORT_PATTERN)) {
+      found[match[2]] = match[3];
+    }
+  }
+  return found;
+}
+
+function rewriteCdnImports(code) {
+  return code.replace(CDN_IMPORT_PATTERN, (_, quote, pkg, version, subpath) => `${quote}${pkg}${subpath}${quote}`);
+}
+
 const ASSET_EXTENSIONS = 'png|jpe?g|webp|gif|svg|mp4|mov|webm|m4a|mp3|wav|ttf|otf|woff2?';
 const ASSET_REQUIRE_PATTERN = new RegExp(`\\brequire\\(\\s*(['"])((?:[@~]\\/|\\.{1,2}\\/)[^'"]+\\.(?:${ASSET_EXTENSIONS}))\\1\\s*\\)`, 'gi');
 const ASSET_IMPORT_PATTERN = new RegExp(`(\\bfrom\\s*|\\bimport\\s+)(['"])((?:[@~]\\/|\\.{1,2}\\/)[^'"]+\\.(?:${ASSET_EXTENSIONS}))\\2`, 'gi');
@@ -1480,7 +1500,7 @@ function rewriteAssetImports(code, filePath, assetModuleOf, missing) {
 function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf, missingAssets) {
   // Alias @/ et ~/ d'abord, puis modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
   const importPattern = buildModuleImportPattern(modules);
-  let output = rewriteAliasImports(rewriteAssetImports(code, filePath, assetModuleOf, missingAssets), filePath, rawFiles).replace(
+  let output = rewriteAliasImports(rewriteAssetImports(rewriteCdnImports(code), filePath, assetModuleOf, missingAssets), filePath, rawFiles).replace(
     importPattern,
     (_, quote, specifier) => {
       const target = modules.find((module) => module.pattern === specifier).file;
@@ -1974,6 +1994,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}, routeOve
   }
 
   const dependencies = {};
+  Object.assign(dependencies, collectCdnPackages(rawFiles));
   const skipped = [];
   for (const [name, version] of Object.entries(declared)) {
     if (SKIPPED_DEPENDENCIES.has(name) || SKIPPED_DEPENDENCY_PATTERN.test(name)) {
