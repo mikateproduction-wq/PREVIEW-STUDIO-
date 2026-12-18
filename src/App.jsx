@@ -45,10 +45,11 @@ const IGNORED_SEGMENTS = new Set([
 
 const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|tailwind\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
 
-const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt|svg)$/i;
-const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp)$/i;
-const MAX_IMAGE_BYTES = 300 * 1024;
-const MAX_ASSETS = 60;
+const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt)$/i;
+const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp|gif|svg)$/i;
+const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
+const MAX_ASSETS = 120;
+const TOTAL_ASSET_BYTES = 12 * 1024 * 1024;
 
 const ENTRY_CANDIDATES = [
   'src/App.tsx', 'src/App.jsx', 'src/App.ts', 'src/App.js',
@@ -271,6 +272,93 @@ function buildIconModule(names) {
     .join('\n');
   return `${ICON_MODULE_HEADER}\n${exportLines}\nexport default makeIcon('Icon');\n`;
 }
+
+// @expo/vector-icons : familles courantes rendues en SVG via lucide-react (mapping de noms + fallback sûr).
+const VECTOR_ICONS_MODULE = `import React from 'react';
+import * as Lucide from 'lucide-react';
+
+const ICON_ALIASES = {
+  'add': 'Plus', 'add-circle': 'PlusCircle', 'arrow-back': 'ArrowLeft', 'arrow-forward': 'ArrowRight',
+  'arrow-up': 'ArrowUp', 'arrow-down': 'ArrowDown', 'calendar': 'Calendar', 'camera': 'Camera',
+  'checkmark': 'Check', 'checkmark-circle': 'CheckCircle', 'chevron-forward': 'ChevronRight',
+  'chevron-back': 'ChevronLeft', 'close': 'X', 'close-circle': 'XCircle', 'cart': 'ShoppingCart',
+  'create': 'Pencil', 'edit': 'Pencil', 'eye': 'Eye', 'eye-off': 'EyeOff', 'heart': 'Heart',
+  'help-circle': 'HelpCircle', 'home': 'Home', 'information-circle': 'Info', 'lock-closed': 'Lock',
+  'log-out': 'LogOut', 'mail': 'Mail', 'menu': 'Menu', 'more-horiz': 'MoreHorizontal',
+  'more-vert': 'MoreVertical', 'notifications': 'Bell', 'person': 'User', 'play': 'Play',
+  'pause': 'Pause', 'refresh': 'RefreshCw', 'remove': 'Minus', 'search': 'Search', 'settings': 'Settings',
+  'share': 'Share2', 'star': 'Star', 'time': 'Clock', 'trash': 'Trash2', 'delete': 'Trash2',
+  'warning': 'AlertTriangle', 'location': 'MapPin', 'send': 'Send', 'image': 'Image', 'videocam': 'Video',
+  'call': 'Phone', 'chatbubble': 'MessageCircle', 'download': 'Download', 'filter': 'Filter',
+  'flame': 'Flame', 'barbell': 'Dumbbell', 'fitness': 'Dumbbell', 'body': 'PersonStanding',
+  'water': 'Droplet', 'moon': 'Moon', 'sunny': 'Sun', 'stats-chart': 'BarChart2', 'trophy': 'Trophy',
+  'book': 'Book', 'list': 'List', 'grid': 'LayoutGrid'
+};
+
+function toPascal(name) {
+  return String(name || '').split(/[- _]+/).filter(Boolean).map(function (part) {
+    return part.charAt(0).toUpperCase() + part.slice(1);
+  }).join('');
+}
+
+function resolveIcon(name) {
+  const raw = String(name || '');
+  const stripped = raw.replace(/-(outline|sharp|filled|round|two-tone|circle-outline)$/, '');
+  const candidates = [ICON_ALIASES[raw], ICON_ALIASES[stripped], toPascal(raw), toPascal(stripped)];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    if (candidate && Lucide[candidate]) return Lucide[candidate];
+  }
+  return null;
+}
+
+function flatStyle(style) {
+  if (!style) return undefined;
+  if (Array.isArray(style)) return Object.assign({}, ...style.map(flatStyle));
+  return style;
+}
+
+function makeFamily(family) {
+  function VectorIcon(props) {
+    const size = props.size || 24;
+    const color = props.color || 'currentColor';
+    const Resolved = resolveIcon(props.name);
+    if (Resolved) {
+      return React.createElement(Resolved, { size: size, color: color, strokeWidth: 2, style: flatStyle(props.style) });
+    }
+    const letter = String(props.name || '?').charAt(0).toUpperCase();
+    return React.createElement('span', {
+      title: family + ': ' + props.name,
+      style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: size, height: size, boxSizing: 'border-box', color: color, border: '1px dashed currentColor', borderRadius: 4, fontSize: Math.round(size * 0.55), fontWeight: 700, lineHeight: 1 },
+    }, letter);
+  }
+  VectorIcon.displayName = family;
+  return VectorIcon;
+}
+
+export const Ionicons = makeFamily('Ionicons');
+export const Feather = makeFamily('Feather');
+export const MaterialCommunityIcons = makeFamily('MaterialCommunityIcons');
+export const MaterialIcons = makeFamily('MaterialIcons');
+export const FontAwesome = makeFamily('FontAwesome');
+export const FontAwesome5 = makeFamily('FontAwesome5');
+export const FontAwesome6 = makeFamily('FontAwesome6');
+export const AntDesign = makeFamily('AntDesign');
+export const Entypo = makeFamily('Entypo');
+export const EvilIcons = makeFamily('EvilIcons');
+export const Fontisto = makeFamily('Fontisto');
+export const Foundation = makeFamily('Foundation');
+export const Octicons = makeFamily('Octicons');
+export const SimpleLineIcons = makeFamily('SimpleLineIcons');
+export const Zocial = makeFamily('Zocial');
+
+export default {
+  Ionicons: Ionicons, Feather: Feather, MaterialCommunityIcons: MaterialCommunityIcons,
+  MaterialIcons: MaterialIcons, FontAwesome: FontAwesome, FontAwesome5: FontAwesome5, FontAwesome6: FontAwesome6,
+  AntDesign: AntDesign, Entypo: Entypo, EvilIcons: EvilIcons, Fontisto: Fontisto, Foundation: Foundation,
+  Octicons: Octicons, SimpleLineIcons: SimpleLineIcons, Zocial: Zocial,
+};
+`;
 
 /** lucide-react-native est servi par lucide-react (vraies icônes SVG). Une icône absente retombe sur une lettre. */
 function buildLucideModule(names) {
@@ -902,7 +990,7 @@ const VIRTUAL_MODULES = [
   { pattern: 'expo-linear-gradient', file: '__linear_gradient.js', build: () => LINEAR_GRADIENT_MOCK },
   { pattern: 'expo-status-bar', file: '__status_bar.js', build: () => STATUS_BAR_MOCK },
   { pattern: 'expo-haptics', file: '__haptics.js', build: () => HAPTICS_MOCK },
-  { pattern: '@expo/vector-icons', file: '__vector_icons.js', build: buildIconModule },
+  { pattern: '@expo/vector-icons', file: '__vector_icons.js', build: () => VECTOR_ICONS_MODULE },
   { pattern: 'lucide-react-native', file: '__lucide_icons.js', build: buildLucideModule },
   { pattern: 'react-native-reanimated', file: '__reanimated.js', build: () => REANIMATED_MOCK },
   { pattern: 'react-native-svg', file: '__svg.js', build: () => SVG_MOCK },
@@ -1143,7 +1231,14 @@ async function githubJson(url) {
  * Imports : ZIP et GitHub
  * ========================================================================== */
 
-const MIME_BY_EXTENSION = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+const MIME_BY_EXTENSION = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  svg: 'image/svg+xml',
+};
 
 function imageMime(path) {
   const extension = path.split('.').pop().toLowerCase();
@@ -1237,7 +1332,15 @@ async function importFromGithub(input, onStatus) {
   }
 
   // Images locales (≤ 300 Ko) : converties en Data URL et stockées comme des fichiers du projet.
-  const assetKeys = scopePaths(imagePaths, appRoot).slice(0, MAX_ASSETS);
+  const imageSizes = new Map(blobNodes.map((node) => [node.path, node.size ?? 0]));
+  const assetKeys = [];
+  let assetBudget = TOTAL_ASSET_BYTES;
+  for (const key of scopePaths(imagePaths, appRoot)) {
+    const size = imageSizes.get(`${appRoot}${key}`) ?? 0;
+    if (assetKeys.length >= MAX_ASSETS || size > assetBudget) continue;
+    assetBudget -= size;
+    assetKeys.push(key);
+  }
   await Promise.all(
     assetKeys.map(async (key) => {
       try {
@@ -1313,8 +1416,29 @@ function rewriteAliasImports(code, filePath, rawFiles) {
   });
 }
 
-const ASSET_REQUIRE_PATTERN = /\brequire\(\s*(['"])((?:[@~]\/|\.{1,2}\/)[^'"]+\.(?:png|jpe?g|webp))\1\s*\)/gi;
-const ASSET_IMPORT_PATTERN = /(\bfrom\s*|\bimport\s+)(['"])((?:[@~]\/|\.{1,2}\/)[^'"]+\.(?:png|jpe?g|webp))\2/gi;
+const ASSET_EXTENSIONS = 'png|jpe?g|webp|gif|svg|mp4|mov|webm|m4a|mp3|wav|ttf|otf|woff2?';
+const ASSET_REQUIRE_PATTERN = new RegExp(`\\brequire\\(\\s*(['"])((?:[@~]\\/|\\.{1,2}\\/)[^'"]+\\.(?:${ASSET_EXTENSIONS}))\\1\\s*\\)`, 'gi');
+const ASSET_IMPORT_PATTERN = new RegExp(`(\\bfrom\\s*|\\bimport\\s+)(['"])((?:[@~]\\/|\\.{1,2}\\/)[^'"]+\\.(?:${ASSET_EXTENSIONS}))\\2`, 'gi');
+
+// Placeholders non cassants : jamais d'erreur de résolution pour un asset absent, trop lourd ou non supporté.
+const PLACEHOLDER_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const SVG_PLACEHOLDER_MODULE = `import React from 'react';
+export default function SvgPlaceholder(props) {
+  return React.createElement('div', { style: Object.assign({ width: props.width || 24, height: props.height || 24, background: 'rgba(148, 163, 184, 0.2)', borderRadius: 4 }, props.style) });
+}
+`;
+
+/** Code du module d'un asset : SVG rendu comme composant <img>, autres images comme Data URL. */
+function assetModuleCode(path, dataUrl) {
+  if (/\.svg$/i.test(path)) {
+    return `import React from 'react';
+export default function SvgAsset(props) {
+  return React.createElement('img', { src: ${JSON.stringify(dataUrl)}, alt: '', width: props.width, height: props.height, style: props.style });
+}
+`;
+  }
+  return `export default ${JSON.stringify(dataUrl)};\n`;
+}
 
 /** Chemin normalisé (sans préfixe) d'un specifier relatif depuis un fichier source. */
 function joinRelative(fromFile, specifier) {
@@ -1327,7 +1451,7 @@ function joinRelative(fromFile, specifier) {
   return parts.join('/');
 }
 
-function assetModuleFor(filePath, specifier, assetModuleOf) {
+function assetModuleFor(filePath, specifier, assetModuleOf, missing) {
   let target;
   if (specifier.startsWith('@/') || specifier.startsWith('~/')) {
     const base = specifier.slice(2);
@@ -1335,26 +1459,28 @@ function assetModuleFor(filePath, specifier, assetModuleOf) {
   } else {
     target = joinRelative(filePath, specifier);
   }
-  return target ? assetModuleOf[target] ?? null : null;
+  if (target && assetModuleOf[target] !== undefined) return assetModuleOf[target];
+  missing.add(specifier);
+  return /\.svg$/i.test(specifier) ? '__asset_placeholder_svg.js' : '__asset_placeholder.js';
 }
 
-/** Réécrit require('x.png') en module image (valeur par défaut = Data URL) et import logo from 'x.png'. */
-function rewriteAssetImports(code, filePath, assetModuleOf) {
+/** Réécrit require('x.png') (valeur par défaut = Data URL) et import logo from 'x.png' vers les modules assets. */
+function rewriteAssetImports(code, filePath, assetModuleOf, missing) {
   return code
-    .replace(ASSET_REQUIRE_PATTERN, (match, quote, specifier) => {
-      const file = assetModuleFor(filePath, specifier, assetModuleOf);
-      return file ? `(require(${quote}${relativeToRoot(filePath, file)}${quote}).default)` : match;
+    .replace(ASSET_REQUIRE_PATTERN, (_, quote, specifier) => {
+      const file = assetModuleFor(filePath, specifier, assetModuleOf, missing);
+      return `(require(${quote}${relativeToRoot(filePath, file)}${quote}).default)`;
     })
-    .replace(ASSET_IMPORT_PATTERN, (match, prefix, quote, specifier) => {
-      const file = assetModuleFor(filePath, specifier, assetModuleOf);
-      return file ? `${prefix}${quote}${relativeToRoot(filePath, file)}${quote}` : match;
+    .replace(ASSET_IMPORT_PATTERN, (_, prefix, quote, specifier) => {
+      const file = assetModuleFor(filePath, specifier, assetModuleOf, missing);
+      return `${prefix}${quote}${relativeToRoot(filePath, file)}${quote}`;
     });
 }
 
-function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf) {
+function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf, missingAssets) {
   // Alias @/ et ~/ d'abord, puis modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
   const importPattern = buildModuleImportPattern(modules);
-  let output = rewriteAliasImports(rewriteAssetImports(code, filePath, assetModuleOf), filePath, rawFiles).replace(
+  let output = rewriteAliasImports(rewriteAssetImports(code, filePath, assetModuleOf, missingAssets), filePath, rawFiles).replace(
     importPattern,
     (_, quote, specifier) => {
       const target = modules.find((module) => module.pattern === specifier).file;
@@ -1717,9 +1843,59 @@ function buildProviderList(rawFiles, dependencies) {
       add({ name: candidate.name, isDefault: candidate.isDefault, importPath: `./${stripExtension(candidate.path)}` }),
     );
   // Tri strict par rang logique ; à rang égal, l'ordre d'origine (app/_layout puis détection) est conservé.
-  return list
+  const ranked = list
     .map((item, order) => ({ ...item, order }))
     .sort((a, b) => providerRank(a.name) - providerRank(b.name) || a.order - b.order);
+  return orderByDependencies(ranked, rawFiles);
+}
+
+/** Stem (sans extension) du fichier d'un Provider du projet, ou null pour un paquet npm. */
+function providerStem(item) {
+  return item.importPath.startsWith('./') ? item.importPath.slice(2) : null;
+}
+
+/** Stems des fichiers du projet importés par le fichier source d'un Provider. */
+function importedStems(stem, rawFiles) {
+  const path = Object.keys(rawFiles).find((candidate) => stripExtension(candidate) === stem);
+  if (!path || IMAGE_FILE_PATTERN.test(path)) return [];
+  const stems = [];
+  for (const match of rawFiles[path].matchAll(/from\s+(['"])([^'"]+)\1/g)) {
+    const resolved = resolveLayoutImport(path, match[2], rawFiles, {});
+    if (resolved && resolved.startsWith('./')) stems.push(resolved.slice(2));
+  }
+  return stems;
+}
+
+/** Si un Provider dépend d'un autre (import de son module), le fournisseur est placé avant lui. */
+function orderByDependencies(list, rawFiles) {
+  const result = [...list];
+  for (let pass = 0; pass < result.length; pass += 1) {
+    let moved = false;
+    for (let i = 0; i < result.length && !moved; i += 1) {
+      const dependencies = providerStem(result[i]) ? importedStems(providerStem(result[i]), rawFiles) : [];
+      for (let j = i + 1; j < result.length; j += 1) {
+        const stem = providerStem(result[j]);
+        if (stem && dependencies.includes(stem)) {
+          const [provider] = result.splice(j, 1);
+          result.splice(i, 0, provider);
+          moved = true;
+          break;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  return result;
+}
+
+/** Client React Query déjà instancié et exporté par le projet : réutilisé pour ne pas créer un second QueryClient. */
+function findSharedQueryClient(rawFiles) {
+  for (const [path, code] of Object.entries(rawFiles)) {
+    if (!/\.(jsx?|tsx?)$/.test(path)) continue;
+    const match = code.match(/export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+QueryClient\s*\(/);
+    if (match) return { name: match[1], importPath: `./${stripExtension(path)}` };
+  }
+  return null;
 }
 
 // Globales attendues par le code React Native, définies avant tout autre module du projet.
@@ -1809,7 +1985,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}, routeOve
   }
   // react-native-web est requis dès que l'app est Expo/RN ou utilise un mock qui s'appuie dessus.
   if (isExpo || usedVirtual.length > 0) dependencies['react-native-web'] = '0.19.13';
-  if (usedVirtual.some((virtualModule) => virtualModule.pattern === 'lucide-react-native')) {
+  if (usedVirtual.some((virtualModule) => ['lucide-react-native', '@expo/vector-icons'].includes(virtualModule.pattern))) {
     dependencies['lucide-react'] = '0.460.0';
   }
 
@@ -1865,18 +2041,26 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}, routeOve
   const sandpackFiles = {};
   // Images : chaque fichier devient un module dont la valeur par défaut est la Data URL.
   const assetModuleOf = {};
+  const missingAssets = new Set();
   Object.keys(rawFiles)
     .filter((path) => IMAGE_FILE_PATTERN.test(path))
     .sort()
     .forEach((path, index) => {
       assetModuleOf[path] = `__asset_${index}.js`;
-      sandpackFiles[`/__asset_${index}.js`] = { code: `export default ${JSON.stringify(rawFiles[path])};\n` };
+      sandpackFiles[`/__asset_${index}.js`] = { code: assetModuleCode(path, rawFiles[path]) };
     });
+  sandpackFiles['/__asset_placeholder.js'] = { code: `export default ${JSON.stringify(PLACEHOLDER_GIF)};\n` };
+  sandpackFiles['/__asset_placeholder_svg.js'] = { code: SVG_PLACEHOLDER_MODULE };
   for (const [path, code] of Object.entries(rawFiles)) {
     if (path === 'package.json' || IMAGE_FILE_PATTERN.test(path)) continue;
     sandpackFiles[`/${path}`] = {
-      code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules, assetModuleOf), envVars),
+      code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules, assetModuleOf, missingAssets), envVars),
     };
+  }
+  if (missingAssets.size > 0) {
+    warnings.push(
+      `Assets remplacés par un placeholder (absents, trop lourds ou non supportés) : ${[...missingAssets].slice(0, 8).join(', ')}.`,
+    );
   }
   for (const virtualModule of activeModules) {
     const names = collectNamedImports(rawFiles, virtualModule.pattern);
@@ -1907,8 +2091,13 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
     entry = `/${indexFile}`;
     const providers = buildProviderList(rawFiles, dependencies);
     const needsQueryClient = providers.some((provider) => provider.queryClient);
+    const sharedClient = needsQueryClient ? findSharedQueryClient(rawFiles) : null;
     const providerImports = [
-      needsQueryClient ? "import { QueryClient as PreviewQueryClient } from '@tanstack/react-query';" : '',
+      ...(sharedClient
+        ? [`import { ${sharedClient.name} as PreviewSharedQueryClient } from '${sharedClient.importPath}';`]
+        : needsQueryClient
+          ? ["import { QueryClient as PreviewQueryClient } from '@tanstack/react-query';"]
+          : []),
       ...providers.map((provider, index) =>
         provider.isDefault
           ? `import PreviewProvider${index} from '${provider.importPath}';`
@@ -1917,7 +2106,11 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
     ]
       .filter(Boolean)
       .join('\n');
-    const queryClientDecl = needsQueryClient ? 'const PREVIEW_QUERY_CLIENT = new PreviewQueryClient();' : '';
+    const queryClientDecl = sharedClient
+      ? 'const PREVIEW_QUERY_CLIENT = PreviewSharedQueryClient;'
+      : needsQueryClient
+        ? 'const PREVIEW_QUERY_CLIENT = new PreviewQueryClient();'
+        : '';
     const providerList = providers
       .map((provider, index) =>
         `{ Component: PreviewProvider${index}, props: ${provider.queryClient ? '{ client: PREVIEW_QUERY_CLIENT }' : 'null'} }`,
@@ -2236,7 +2429,7 @@ export default function App() {
       const appRoot = await resolveAppRoot(allPaths, readText);
       const scoped = scopePaths(allPaths, appRoot);
       const textScoped = scoped.filter((path) => !IMAGE_FILE_PATTERN.test(path));
-      const imageKeys = scoped.filter((path) => IMAGE_FILE_PATTERN.test(path)).slice(0, MAX_ASSETS);
+      const imageKeys = scoped.filter((path) => IMAGE_FILE_PATTERN.test(path));
       const selected = prioritize(textScoped, MAX_FILES);
       const warnings = [];
       if (appRoot) warnings.push(`Sous-dossier applicatif détecté : ${appRoot}`);
@@ -2248,9 +2441,14 @@ export default function App() {
         if (bytes.byteLength > MAX_FILE_BYTES) continue;
         files[relPath] = new TextDecoder('utf-8').decode(bytes);
       }
+      let zipAssetBudget = TOTAL_ASSET_BYTES;
+      let zipAssetCount = 0;
       for (const relPath of imageKeys) {
+        if (zipAssetCount >= MAX_ASSETS) break;
         const bytes = await byPath[`${appRoot}${relPath}`].async('uint8array');
-        if (bytes.byteLength > MAX_IMAGE_BYTES) continue;
+        if (bytes.byteLength > MAX_IMAGE_BYTES || bytes.byteLength > zipAssetBudget) continue;
+        zipAssetBudget -= bytes.byteLength;
+        zipAssetCount += 1;
         files[relPath] = `data:${imageMime(relPath)};base64,${bytesToBase64(bytes)}`;
       }
 
