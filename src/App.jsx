@@ -905,6 +905,7 @@ const VIRTUAL_MODULES = [
   { pattern: 'expo-clipboard', file: '__clipboard.js', build: () => EXPO_CLIPBOARD_MOCK },
   { pattern: 'expo-web-browser', file: '__web_browser.js', build: () => EXPO_WEB_BROWSER_MOCK },
   { pattern: 'expo-notifications', file: '__notifications.js', build: () => EXPO_NOTIFICATIONS_MOCK },
+  { pattern: '@react-native-community/netinfo', file: '__netinfo.js', build: () => NETINFO_MOCK },
 ];
 
 function escapeRegex(value) {
@@ -1266,9 +1267,37 @@ function rewriteSource(code, isExpo, filePath, rawFiles, modules) {
   if (isExpo) {
     output = output.replace(/(['"])react-native\1/g, '$1react-native-web$1');
   }
+  // Contextes sans valeur par défaut : un Provider manquant renvoie un objet tolérant au lieu de undefined.
+  output = output.replace(
+    /\bcreateContext\s*(<[^>]*>)?\s*\(\s*(?:undefined|null)?\s*\)/g,
+    (_, generic) => `createContext${generic || ''}(globalThis.__previewContextDefault())`,
+  );
   // Retire les points d'entrée natifs (registerRootComponent / AppRegistry) : le rendu est piloté par l'index généré.
   return output.replace(/^[^\n]*\b(?:registerRootComponent|AppRegistry\.registerComponent)\s*\([^\n]*$/gm, '');
 }
+
+const NETINFO_MOCK = `const state = { type: 'wifi', isConnected: true, isInternetReachable: true, isWifiEnabled: true, details: null };
+
+function fetchState() {
+  return Promise.resolve(Object.assign({}, state));
+}
+
+export function addEventListener() {
+  return function unsubscribe() {};
+}
+
+export function useNetInfo() {
+  return Object.assign({}, state);
+}
+
+export function refresh() {
+  return fetchState();
+}
+
+const NetInfo = { fetch: fetchState, addEventListener: addEventListener, useNetInfo: useNetInfo, refresh: refresh };
+
+export default NetInfo;
+`;
 
 const EXPO_NOTIFICATIONS_MOCK = `export const AndroidImportance = { UNKNOWN: 0, UNSPECIFIED: 0, NONE: 1, MIN: 2, LOW: 3, DEFAULT: 4, HIGH: 5, MAX: 5 };
 export const AndroidNotificationPriority = { DEFAULT: 'default', HIGH: 'high', LOW: 'low', MAX: 'max', MIN: 'min' };
@@ -1494,12 +1523,20 @@ function collectProviderCandidates(rawFiles) {
   return candidates;
 }
 
-/** Ordre de repli quand app/_layout est absent : Auth (externe), puis Profile/User, puis Theme. */
+/** Ordre strict du plus externe au plus interne. Tout Provider non listé (Dialog, Modal, Toast…) reste en dernier. */
+const PREVIEW_PROVIDER_ORDER = [
+  /^QueryClientProvider$/,
+  /^SafeAreaProvider$/,
+  /(Language|I18n|Locale)Provider$/,
+  /ThemeProvider$/,
+  /(Auth|Session)Provider$/,
+  /(Profile|User)Provider$/,
+  /NotificationProvider$/,
+];
+
 function providerRank(name) {
-  if (/Auth/i.test(name)) return 0;
-  if (/Profile|User/i.test(name)) return 1;
-  if (/Theme/i.test(name)) return 2;
-  return 3;
+  const index = PREVIEW_PROVIDER_ORDER.findIndex((pattern) => pattern.test(name));
+  return index === -1 ? PREVIEW_PROVIDER_ORDER.length : index;
 }
 
 /** Résout un chemin sans extension vers un fichier du projet (exact, extension, puis dossier index). */
@@ -1571,21 +1608,49 @@ function buildProviderList(rawFiles, dependencies) {
     const key = `${item.importPath}#${item.name}`;
     if (seen.has(key)) return;
     seen.add(key);
-    list.push(item);
+    list.push({
+      ...item,
+      queryClient: item.name === 'QueryClientProvider' && dependencies['@tanstack/react-query'] !== undefined,
+    });
   };
   readLayoutProviders(rawFiles, dependencies).forEach(add);
   collectProviderCandidates(rawFiles)
-    .sort((a, b) => providerRank(a.name) - providerRank(b.name) || a.name.localeCompare(b.name))
+    .sort((a, b) => a.name.localeCompare(b.name))
     .forEach((candidate) =>
       add({ name: candidate.name, isDefault: candidate.isDefault, importPath: `./${stripExtension(candidate.path)}` }),
     );
-  return list;
+  // Tri strict par rang logique ; à rang égal, l'ordre d'origine (app/_layout puis détection) est conservé.
+  return list
+    .map((item, order) => ({ ...item, order }))
+    .sort((a, b) => providerRank(a.name) - providerRank(b.name) || a.order - b.order);
 }
 
 // Globales attendues par le code React Native, définies avant tout autre module du projet.
 const GLOBALS_SHIM = `globalThis.__DEV__ = false;
 if (typeof window !== 'undefined') window.__DEV__ = false;
 globalThis.global = globalThis;
+globalThis.__previewContextDefault = function () {
+  function tolerant() {
+    const target = function () {};
+    return new Proxy(target, {
+      get: function (_, key) {
+        if (key === 't') return function (k) { return k; };
+        if (key === 'user' || key === 'profile') return null;
+        if (key === 'loading') return false;
+        if (key === 'then') return undefined;
+        if (key === 'length') return 0;
+        if (key === 'toString' || key === 'valueOf') return function () { return ''; };
+        if (key === Symbol.toPrimitive) return function () { return ''; };
+        if (key === Symbol.iterator) return function () { return [][Symbol.iterator](); };
+        if (typeof key === 'symbol') return undefined;
+        return tolerant();
+      },
+      apply: function () { return tolerant(); },
+      construct: function () { return tolerant(); },
+    });
+  }
+  return tolerant();
+};
 `;
 
 function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
@@ -1731,14 +1796,23 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
   if (entryPath) {
     entry = `/${indexFile}`;
     const providers = buildProviderList(rawFiles, dependencies);
-    const providerImports = providers
-      .map((provider, index) =>
+    const needsQueryClient = providers.some((provider) => provider.queryClient);
+    const providerImports = [
+      needsQueryClient ? "import { QueryClient as PreviewQueryClient } from '@tanstack/react-query';" : '',
+      ...providers.map((provider, index) =>
         provider.isDefault
           ? `import PreviewProvider${index} from '${provider.importPath}';`
           : `import { ${provider.name} as PreviewProvider${index} } from '${provider.importPath}';`,
-      )
+      ),
+    ]
+      .filter(Boolean)
       .join('\n');
-    const providerList = providers.map((_, index) => `PreviewProvider${index}`).join(', ');
+    const queryClientDecl = needsQueryClient ? 'const PREVIEW_QUERY_CLIENT = new PreviewQueryClient();' : '';
+    const providerList = providers
+      .map((provider, index) =>
+        `{ Component: PreviewProvider${index}, props: ${provider.queryClient ? '{ client: PREVIEW_QUERY_CLIENT }' : 'null'} }`,
+      )
+      .join(',\n  ');
     sandpackFiles[entry] = {
       code: `${bootImports}${cssImport}import React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -1746,12 +1820,15 @@ import * as AppModule from './${stripExtension(entryPath)}';
 ${providerImports}
 
 const App = AppModule.default ?? AppModule.App;
-const PREVIEW_PROVIDERS = [${providerList}];
+${queryClientDecl}
+const PREVIEW_PROVIDERS = [
+  ${providerList}
+];
 
 ${PREVIEW_ERROR_BOUNDARY}
 
 function withProviders(node) {
-  return PREVIEW_PROVIDERS.reduceRight((child, Provider) => React.createElement(Provider, null, child), node);
+  return PREVIEW_PROVIDERS.reduceRight((child, entry) => React.createElement(entry.Component, entry.props, child), node);
 }
 
 createRoot(document.getElementById('root')).render(
