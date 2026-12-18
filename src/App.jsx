@@ -190,8 +190,13 @@ function injectEnv(code, envVars) {
   let output = code;
   for (const [key, value] of Object.entries(envVars)) {
     const literal = JSON.stringify(value);
-    output = output.split(`process.env.${key}`).join(literal);
-    output = output.split(`import.meta.env.${key}`).join(literal);
+    // Échappe les caractères spéciaux regex (la clé est validée par ENV_KEY_PATTERN, mais restons défensifs).
+    const name = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Frontière de mot : FOO ne doit jamais toucher process.env.FOO_BAR.
+    // Fonction de remplacement : évite l'interprétation des $& ou $1 présents dans la valeur.
+    output = output.replace(new RegExp(`(?:process\\.env|import\\.meta\\.env)\\.${name}(?![\\w$])`, 'g'), () => literal);
+    // Notation crochets : process.env["FOO"] ou process.env['FOO'].
+    output = output.replace(new RegExp(`process\\.env\\[\\s*(['"\`])${name}\\1\\s*\\]`, 'g'), () => literal);
   }
   return output;
 }
