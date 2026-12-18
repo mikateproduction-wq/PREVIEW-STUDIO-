@@ -93,6 +93,8 @@ const SKIPPED_DEPENDENCIES = new Set([
   'expo-constants', '@expo/vector-icons', 'lucide-react-native',
 ]);
 
+// Outils de build et cœur React : ignorés sans avertissement (ils ne sont pas des fonctionnalités perdues).
+const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
 const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler|worklets)$)/;
 
 const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
@@ -1998,7 +2000,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}, routeOve
   const skipped = [];
   for (const [name, version] of Object.entries(declared)) {
     if (SKIPPED_DEPENDENCIES.has(name) || SKIPPED_DEPENDENCY_PATTERN.test(name)) {
-      skipped.push(name);
+      if (!SILENT_SKIPPED_DEPENDENCIES.has(name) && !/^@types\//.test(name)) skipped.push(name);
       continue;
     }
     if (typeof version !== 'string' || UNSUPPORTED_VERSION_PATTERN.test(version)) continue;
