@@ -1948,7 +1948,9 @@ globalThis.__previewContextDefault = function () {
 };
 `;
 
-function buildProject(rawFiles, label, baseWarnings = [], envVars = {}, routeOverride = null) {
+function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeOverride = null) {
+  // Tests unitaires et configuration ESLint jamais envoyés à l'aperçu, même si l'appelant ne les a pas filtrés.
+  const rawFiles = Object.fromEntries(Object.entries(inputFiles).filter(([path]) => !TEST_FILE_PATTERN.test(path)));
   const warnings = [...baseWarnings];
 
   if (Object.keys(rawFiles).length === 0) {
