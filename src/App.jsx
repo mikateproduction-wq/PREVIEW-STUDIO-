@@ -330,6 +330,191 @@ export async function notificationAsync() {}
 export async function selectionAsync() {}
 `;
 
+const MOCK_FLATTEN = `function flatten(style) {
+  return [].concat(style || []).reduce(function (acc, item) {
+    return Object.assign(acc, item || {});
+  }, {});
+}
+`;
+
+const REANIMATED_MOCK = `import React from 'react';
+
+${MOCK_FLATTEN}
+function makeAnimated(tag) {
+  return function AnimatedComponent(props) {
+    const rest = Object.assign({}, props, { style: flatten(props.style) });
+    delete rest.entering;
+    delete rest.exiting;
+    delete rest.layout;
+    return React.createElement(tag, rest, props.children);
+  };
+}
+
+const AnimatedView = makeAnimated('div');
+const AnimatedText = makeAnimated('span');
+const AnimatedImage = makeAnimated('img');
+const AnimatedScrollView = makeAnimated('div');
+
+export const Animated = {
+  View: AnimatedView,
+  Text: AnimatedText,
+  Image: AnimatedImage,
+  ScrollView: AnimatedScrollView,
+  createAnimatedComponent: function (component) {
+    return component;
+  },
+};
+
+export function useSharedValue(initialValue) {
+  const ref = React.useRef(null);
+  if (ref.current === null) ref.current = { value: initialValue };
+  return ref.current;
+}
+
+export function useDerivedValue(compute) {
+  return useSharedValue(compute());
+}
+
+export function useAnimatedStyle(updater) {
+  try {
+    return updater() || {};
+  } catch (error) {
+    return {};
+  }
+}
+
+export function useAnimatedProps(updater) {
+  try {
+    return updater() || {};
+  } catch (error) {
+    return {};
+  }
+}
+
+export function withTiming(toValue) {
+  return toValue;
+}
+
+export function withSpring(toValue) {
+  return toValue;
+}
+
+export function withDelay(delay, animation) {
+  return animation;
+}
+
+export function withRepeat(animation) {
+  return animation;
+}
+
+export function withSequence() {
+  return arguments[arguments.length - 1];
+}
+
+export function runOnJS(fn) {
+  return fn;
+}
+
+export function runOnUI(fn) {
+  return fn;
+}
+
+export const Easing = {
+  linear: function (t) {
+    return t;
+  },
+  ease: function (t) {
+    return t;
+  },
+};
+
+// Animations d'entrée / sortie : API chaînable (FadeIn.duration(300).delay(100)) sans effet visuel.
+function chainable() {
+  const api = {};
+  ['duration', 'delay', 'springify', 'damping', 'stiffness', 'withInitialValues', 'easing', 'build', 'getDuration'].forEach(
+    function (name) {
+      api[name] = function () {
+        return api;
+      };
+    },
+  );
+  return api;
+}
+
+export const FadeIn = chainable();
+export const FadeOut = chainable();
+export const FadeInDown = chainable();
+export const FadeInUp = chainable();
+export const FadeOutDown = chainable();
+export const FadeOutUp = chainable();
+export const SlideInRight = chainable();
+export const SlideInLeft = chainable();
+
+export default Animated;
+`;
+
+const SVG_MOCK = `import React from 'react';
+
+${MOCK_FLATTEN}
+function makeSvgElement(tag) {
+  return function SvgElement(props) {
+    return React.createElement(tag, Object.assign({}, props, { style: flatten(props.style) }), props.children);
+  };
+}
+
+export const Svg = makeSvgElement('svg');
+export const Path = makeSvgElement('path');
+export const Circle = makeSvgElement('circle');
+export const Rect = makeSvgElement('rect');
+export const G = makeSvgElement('g');
+export const Defs = makeSvgElement('defs');
+export const LinearGradient = makeSvgElement('linearGradient');
+export const RadialGradient = makeSvgElement('radialGradient');
+export const Stop = makeSvgElement('stop');
+export const Line = makeSvgElement('line');
+export const Polygon = makeSvgElement('polygon');
+export const Polyline = makeSvgElement('polyline');
+export const Ellipse = makeSvgElement('ellipse');
+export const Text = makeSvgElement('text');
+export const Use = makeSvgElement('use');
+export const ClipPath = makeSvgElement('clipPath');
+
+export default Svg;
+`;
+
+const BLUR_MOCK = `import React from 'react';
+
+${MOCK_FLATTEN}
+export function BlurView(props) {
+  const style = Object.assign({ backgroundColor: 'rgba(0, 0, 0, 0.3)' }, flatten(props.style));
+  return React.createElement('div', { style: style }, props.children);
+}
+
+export default BlurView;
+`;
+
+const CONSTANTS_MOCK = `const expoConfig = { name: 'App', slug: 'app', version: '1.0.0', orientation: 'portrait', extra: {} };
+
+const Constants = {
+  expoConfig: expoConfig,
+  manifest: expoConfig,
+  manifest2: null,
+  executionEnvironment: 'storeClient',
+  appOwnership: null,
+  platform: { web: {} },
+  deviceName: 'Web',
+  isDevice: false,
+  sessionId: '',
+  statusBarHeight: 0,
+  systemFonts: [],
+  nativeAppVersion: '1.0.0',
+  nativeBuildVersion: '1',
+};
+
+export { expoConfig };
+export default Constants;
+`;
+
 /** Modules natifs remplacés par des mocks web. Chaque import est réécrit vers le fichier mock. */
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
@@ -339,6 +524,10 @@ const VIRTUAL_MODULES = [
   { pattern: 'expo-haptics', file: '__haptics.js', build: () => HAPTICS_MOCK },
   { pattern: '@expo/vector-icons', file: '__vector_icons.js', build: buildIconModule },
   { pattern: 'lucide-react-native', file: '__lucide_icons.js', build: buildIconModule },
+  { pattern: 'react-native-reanimated', file: '__reanimated.js', build: () => REANIMATED_MOCK },
+  { pattern: 'react-native-svg', file: '__svg.js', build: () => SVG_MOCK },
+  { pattern: 'expo-blur', file: '__blur.js', build: () => BLUR_MOCK },
+  { pattern: 'expo-constants', file: '__constants.js', build: () => CONSTANTS_MOCK },
 ];
 
 function escapeRegex(value) {
@@ -591,9 +780,51 @@ function relativeToRoot(filePath, target) {
   return depth > 0 ? `${'../'.repeat(depth)}${target}` : `./${target}`;
 }
 
-function rewriteSource(code, isExpo, filePath) {
-  // Imports des modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
-  let output = code.replace(
+const RESOLVE_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js'];
+
+// Imports et require/import() avec alias @/ ou ~/ (les sous-chemins sont capturés dans la groupe 3).
+const ALIAS_IMPORT_PATTERN = /(\bfrom\s*|\brequire\(\s*|\bimport\s*\(\s*|\bimport\s+)(['"])[@~]\/([^'"]+)\2/g;
+
+/** Chemin relatif (sans ./ ni ../ superflus) depuis un fichier source vers un chemin cible de la racine Sandpack. */
+function relativeFrom(fromFile, toPath) {
+  const fromDir = fromFile.split('/').slice(0, -1);
+  const toParts = toPath.split('/');
+  let common = 0;
+  while (common < fromDir.length && common < toParts.length - 1 && fromDir[common] === toParts[common]) {
+    common += 1;
+  }
+  const ups = fromDir.length - common;
+  const rest = toParts.slice(common).join('/');
+  return ups > 0 ? `${'../'.repeat(ups)}${rest}` : `./${rest}`;
+}
+
+/**
+ * Résout un chemin d'alias (sans préfixe) vers un fichier réel du projet :
+ * fichier exact, fichier avec extension, puis dossier avec index. Cherche à la racine puis dans src/.
+ */
+function resolveModuleTarget(base, rawFiles) {
+  const clean = base.replace(/\/+$/, '');
+  for (const root of ['', 'src/']) {
+    const stem = `${root}${clean}`;
+    if (rawFiles[stem] !== undefined) return stem;
+    if (RESOLVE_EXTENSIONS.some((ext) => rawFiles[`${stem}${ext}`] !== undefined)) return stem;
+    if (RESOLVE_EXTENSIONS.some((ext) => rawFiles[`${stem}/index${ext}`] !== undefined)) return `${stem}/index`;
+  }
+  return null;
+}
+
+/** Réécrit les imports @/ et ~/ en chemins relatifs valides depuis le fichier courant. */
+function rewriteAliasImports(code, filePath, rawFiles) {
+  return code.replace(ALIAS_IMPORT_PATTERN, (match, prefix, quote, base) => {
+    const target = resolveModuleTarget(base, rawFiles);
+    if (!target) return match;
+    return `${prefix}${quote}${relativeFrom(filePath, target)}${quote}`;
+  });
+}
+
+function rewriteSource(code, isExpo, filePath, rawFiles) {
+  // Alias @/ et ~/ d'abord, puis modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
+  let output = rewriteAliasImports(code, filePath, rawFiles).replace(
     VIRTUAL_IMPORT_PATTERN,
     (_, quote, specifier) => {
       const target = VIRTUAL_MODULES.find((module) => module.pattern === specifier).file;
@@ -701,7 +932,7 @@ function buildProject(rawFiles, label, baseWarnings = [], envVars = {}) {
   const sandpackFiles = {};
   for (const [path, code] of Object.entries(rawFiles)) {
     if (path === 'package.json') continue;
-    sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo, path), envVars) };
+    sandpackFiles[`/${path}`] = { code: injectEnv(rewriteSource(code, isExpo, path, rawFiles), envVars) };
   }
   for (const virtualModule of usedVirtual) {
     const names = collectNamedImports(rawFiles, virtualModule.pattern);
