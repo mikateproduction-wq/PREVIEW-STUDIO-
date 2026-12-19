@@ -1217,6 +1217,7 @@ function selectAppRoot(packageFiles) {
     } catch {
       continue;
     }
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) continue;
     const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
     if (!APP_ROOT_FRAMEWORKS.some((name) => name in deps)) continue;
     candidates.push({
@@ -1570,8 +1571,9 @@ function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf,
     /\bcreateContext\s*(<[^>]*>)?\s*\(\s*(?:undefined|null)?\s*\)/g,
     (_, generic) => `createContext${generic || ''}(globalThis.__previewContextDefault())`,
   );
-  // Retire les points d'entrée natifs (registerRootComponent / AppRegistry) : le rendu est piloté par l'index généré.
-  return output.replace(/^[^\n]*\b(?:registerRootComponent|AppRegistry\.registerComponent)\s*\([^\n]*$/gm, '');
+  // Points d'entrée natifs (registerRootComponent / AppRegistry) : l'appel devient une fonction neutre.
+  // Remplacer seulement l'appel (et non la ligne) garde le code valide quand les arguments sont sur plusieurs lignes.
+  return output.replace(/\b(?:AppRegistry\s*\.\s*registerComponent|registerRootComponent)\s*\(/g, '(() => undefined)(');
 }
 
 const NETINFO_MOCK = `const state = { type: 'wifi', isConnected: true, isInternetReachable: true, isWifiEnabled: true, details: null };
@@ -2016,7 +2018,8 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   let pkg = {};
   if (rawFiles['package.json'] !== undefined) {
     try {
-      pkg = JSON.parse(rawFiles['package.json']);
+      const parsedPkg = JSON.parse(rawFiles['package.json']);
+      pkg = parsedPkg && typeof parsedPkg === 'object' && !Array.isArray(parsedPkg) ? parsedPkg : {};
     } catch {
       warnings.push('package.json invalide : configuration par défaut appliquée.');
     }
@@ -2024,7 +2027,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
     warnings.push('Aucun package.json détecté : configuration React par défaut.');
   }
 
-  const declared = pkg.dependencies || {};
+  const declared = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {};
   const detected = { ...declared, ...(pkg.devDependencies || {}) };
 
   const usesReactNative = Object.entries(rawFiles).some(
@@ -2114,7 +2117,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
 
   const indexFile = `index.${hasTs ? 'tsx' : 'js'}`;
   const cssPath = CSS_CANDIDATES.find((path) => rawFiles[path] !== undefined);
-  const cssImport = cssPath ? `import './${cssPath}';\n` : '';
+  const cssImport = cssPath ? `import ${JSON.stringify(`./${cssPath}`)};\n` : '';
 
   const sandpackFiles = {};
   // Images : chaque fichier devient un module dont la valeur par défaut est la Data URL.
@@ -2172,14 +2175,14 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
     const sharedClient = needsQueryClient ? findSharedQueryClient(rawFiles) : null;
     const providerImports = [
       ...(sharedClient
-        ? [`import { ${sharedClient.name} as PreviewSharedQueryClient } from '${sharedClient.importPath}';`]
+        ? [`import { ${sharedClient.name} as PreviewSharedQueryClient } from ${JSON.stringify(sharedClient.importPath)};`]
         : needsQueryClient
           ? ["import { QueryClient as PreviewQueryClient } from '@tanstack/react-query';"]
           : []),
       ...providers.map((provider, index) =>
         provider.isDefault
-          ? `import PreviewProvider${index} from '${provider.importPath}';`
-          : `import { ${provider.name} as PreviewProvider${index} } from '${provider.importPath}';`,
+          ? `import PreviewProvider${index} from ${JSON.stringify(provider.importPath)};`
+          : `import { ${provider.name} as PreviewProvider${index} } from ${JSON.stringify(provider.importPath)};`,
       ),
     ]
       .filter(Boolean)
@@ -2356,6 +2359,23 @@ const DEDICATED_FIELDS = [
 ];
 const DEDICATED_KEYS = new Set(DEDICATED_FIELDS.map((field) => field.key));
 
+/**
+ * Détecte une clé service_role (droits totaux, contournement de la RLS) : JWT dont le payload
+ * contient role=service_role, nouvelle clé sb_secret_, ou mention explicite dans la valeur.
+ */
+function isServiceRoleSecret(value) {
+  if (/^sb_secret_/i.test(value) || /service_role/i.test(value)) return true;
+  const payload = value.split('.')[1];
+  if (!payload) return false;
+  try {
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
+    return JSON.parse(json)?.role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
 function EnvModal({ initialText, onClose, onSave }) {
   const [fields, setFields] = useState(() => {
     const initial = parseEnvText(initialText).vars;
@@ -2368,20 +2388,21 @@ function EnvModal({ initialText, onClose, onSave }) {
   });
   const parsed = parseEnvText(text);
   const errors = parsed.errors;
+  // Un champ dédié non vide prime ; sinon la valeur collée dans la zone de texte est conservée (plus rien d'ignoré en silence).
   const vars = {
-    ...Object.fromEntries(Object.entries(parsed.vars).filter(([key]) => !DEDICATED_KEYS.has(key))),
+    ...parsed.vars,
     ...Object.fromEntries(
       DEDICATED_FIELDS.map((field) => [field.key, fields[field.key].trim()]).filter(([, value]) => value !== ''),
     ),
   };
-  const urlValue = fields.EXPO_PUBLIC_SUPABASE_URL.trim();
+  const urlValue = (vars.EXPO_PUBLIC_SUPABASE_URL ?? '').trim();
   const urlError =
     urlValue !== '' && !/^https:\/\/[^\s/]+/.test(urlValue)
       ? "L'URL doit commencer par https:// (ex. https://xxxx.supabase.co)."
       : null;
   const count = Object.keys(vars).length;
   const serviceRoleDetected = Object.entries(vars).some(
-    ([key, value]) => /SERVICE_ROLE/i.test(key) || /service_role/i.test(value),
+    ([key, value]) => /SERVICE_ROLE/i.test(key) || isServiceRoleSecret(value),
   );
 
   return (
@@ -2504,7 +2525,7 @@ function EnvModal({ initialText, onClose, onSave }) {
             <button
               type="button"
               onClick={() => onSave(serializeEnv(vars))}
-              disabled={urlError !== null}
+              disabled={urlError !== null || serviceRoleDetected}
               className="rounded-lg bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Enregistrer
