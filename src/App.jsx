@@ -26,6 +26,7 @@ import {
   Link2,
   KeyRound,
   Trash2,
+  RotateCw,
 } from 'lucide-react';
 
 /* ============================================================================
@@ -34,6 +35,8 @@ import {
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 600;
+const MAX_ZIP_BYTES = 100 * 1024 * 1024;
+const MAX_TEXT_BYTES = 40 * 1024 * 1024;
 const FETCH_CONCURRENCY = 8;
 
 const IGNORED_SEGMENTS = new Set([
@@ -95,7 +98,7 @@ const SKIPPED_DEPENDENCIES = new Set([
 
 // Outils de build et cœur React : ignorés sans avertissement (ils ne sont pas des fonctionnalités perdues).
 const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
-const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-(mmkv|vision-camera|purchases|iap|ble-plx|nfc-manager|sqlite-storage|fs|pdf|maps|webview|camera|gesture-handler|worklets)$)/;
+const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-[a-z0-9-]+$)/;
 
 const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
 
@@ -219,12 +222,14 @@ function loadStoredEnv() {
   }
 }
 
+/** Retourne false si le stockage est indisponible (mode privé, quota dépassé) : l'appelant doit le signaler. */
 function saveStoredEnv(text) {
   try {
     if (text.trim()) window.localStorage.setItem(ENV_STORAGE_KEY, text);
     else window.localStorage.removeItem(ENV_STORAGE_KEY);
+    return true;
   } catch {
-    // Stockage indisponible (mode privé, quota) : les variables restent actives pour la session.
+    return false;
   }
 }
 
@@ -254,7 +259,7 @@ const EXPO_ROUTER_MOCK_FILE = '__expo_router.js';
 const EXPO_ROUTER_MOCK = `import React from 'react';
 
 const noop = () => {};
-const router = {
+export const router = {
   push: noop,
   replace: noop,
   back: noop,
@@ -318,6 +323,26 @@ function makeIcon(name) {
 `;
 
 const VIRTUAL_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/**
+ * Filet de sécurité : tout nom importé depuis un mock et absent de celui-ci reçoit un export tolérant.
+ * Sans lui, l'import échoue à la compilation (« No matching export ») ou renvoie undefined à l'exécution.
+ */
+function withMissingExports(code, names) {
+  const declared = new Set();
+  for (const match of code.matchAll(/export\s+(?:const|let|var|function\*?|class|async\s+function)\s+([A-Za-z_$][\w$]*)/g)) {
+    declared.add(match[1]);
+  }
+  for (const match of code.matchAll(/export\s*\{([^}]*)\}/g)) {
+    for (const part of match[1].split(',')) {
+      const name = part.trim().split(/\s+as\s+/).pop();
+      if (name) declared.add(name);
+    }
+  }
+  const missing = names.filter((name) => name !== 'default' && !declared.has(name) && VIRTUAL_IDENTIFIER.test(name));
+  if (missing.length === 0) return code;
+  return `${code}\n${missing.map((name) => `export const ${name} = globalThis.__previewContextDefault();`).join('\n')}\n`;
+}
 
 /** Génère un module d'icônes avec un export nommé par icône réellement importée. */
 function buildIconModule(names) {
@@ -1039,8 +1064,38 @@ function buildGenericModule(names) {
 }
 
 /** Modules natifs remplacés par des mocks web. Chaque import est réécrit vers le fichier mock. */
+// Graphiques (react-native-chart-kit) : rendus par un cadre visible, car le moteur SVG natif n'existe pas sur le web.
+const CHART_KIT_MOCK = `import React from 'react';
+function ChartPlaceholder(props) {
+  return React.createElement('div', {
+    role: 'img',
+    'aria-label': 'Graphique (aperçu)',
+    style: {
+      width: props.width || '100%',
+      height: props.height || 220,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderRadius: 12,
+      background: 'rgba(148, 163, 184, 0.12)',
+      color: '#94a3b8',
+      fontSize: 13,
+    },
+  }, 'Graphique indisponible en aperçu');
+}
+export const LineChart = ChartPlaceholder;
+export const BarChart = ChartPlaceholder;
+export const PieChart = ChartPlaceholder;
+export const ProgressChart = ChartPlaceholder;
+export const ContributionGraph = ChartPlaceholder;
+export const StackedBarChart = ChartPlaceholder;
+export const AbstractChart = ChartPlaceholder;
+export default ChartPlaceholder;
+`;
+
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
+  { pattern: 'react-native-chart-kit', file: '__chart_kit.js', build: () => CHART_KIT_MOCK },
   { pattern: 'react-native-safe-area-context', file: '__safe_area.js', build: () => SAFE_AREA_MOCK },
   { pattern: 'expo-linear-gradient', file: '__linear_gradient.js', build: () => LINEAR_GRADIENT_MOCK },
   { pattern: 'expo-status-bar', file: '__status_bar.js', build: () => STATUS_BAR_MOCK },
@@ -1153,7 +1208,7 @@ function collectNamedImports(rawFiles, pattern) {
   return [...names];
 }
 
-const ROUTE_EXCLUDE_PATTERN = /(^|\/)(_layout|\+not-found|\+html)\.[jt]sx?$|(^|\/)api\//;
+const ROUTE_EXCLUDE_PATTERN = /(^|\/)(_layout|\+not-found|\+html|\+native-intent)\.[jt]sx?$|(^|\/)api\//;
 
 /** Écrans disponibles dans app/ (hors layouts, +not-found et routes API), pour le sélecteur d'aperçu. */
 function listRoutes(rawFiles) {
@@ -1268,7 +1323,15 @@ function parseGithubUrl(input) {
 }
 
 async function githubJson(url) {
-  const response = await fetch(url, { headers: { Accept: 'application/vnd.github+json' } });
+  let response;
+  try {
+    response = await fetch(url, { headers: { Accept: 'application/vnd.github+json' } });
+  } catch {
+    throw new ImportError(
+      'NETWORK',
+      'GitHub est injoignable : vérifiez votre connexion ou désactivez le bloqueur de contenu, puis réessayez.',
+    );
+  }
   if (response.status === 404) throw new ImportError('NOT_FOUND', 'Ressource introuvable.');
   if (
     response.status === 429 ||
@@ -1367,6 +1430,8 @@ async function importFromGithub(input, onStatus) {
 
   const files = {};
   let processed = 0;
+  let failed = 0;
+  const dropped = scopePaths(blobPaths, appRoot).length - candidates.length;
 
   for (let i = 0; i < candidates.length; i += FETCH_CONCURRENCY) {
     await Promise.all(
@@ -1377,8 +1442,10 @@ async function importFromGithub(input, onStatus) {
             `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${encodedPath}`,
           );
           if (response.ok) files[node.key] = await response.text();
+          else failed += 1;
         } catch {
-          // Une erreur réseau ponctuelle sur un fichier ne doit pas bloquer tout l'import.
+          // Une erreur réseau ponctuelle sur un fichier ne doit pas bloquer tout l'import, mais elle est signalée.
+          failed += 1;
         } finally {
           processed += 1;
           onStatus(`Téléchargement des fichiers ${processed}/${candidates.length}…`);
@@ -1417,6 +1484,8 @@ async function importFromGithub(input, onStatus) {
     label: `${owner}/${repo}${appRoot ? `/${appRoot.slice(0, -1)}` : ''}`,
     truncated: Boolean(tree.truncated),
     appRoot,
+    failed,
+    dropped,
   };
 }
 
@@ -1599,7 +1668,8 @@ const NetInfo = { fetch: fetchState, addEventListener: addEventListener, useNetI
 export default NetInfo;
 `;
 
-const EXPO_NOTIFICATIONS_MOCK = `export const AndroidImportance = { UNKNOWN: 0, UNSPECIFIED: 0, NONE: 1, MIN: 2, LOW: 3, DEFAULT: 4, HIGH: 5, MAX: 5 };
+const EXPO_NOTIFICATIONS_MOCK = `export const SchedulableTriggerInputTypes = { DATE: 'date', CALENDAR: 'calendar', TIME_INTERVAL: 'timeInterval', DAILY: 'daily', WEEKLY: 'weekly', MONTHLY: 'monthly', YEARLY: 'yearly' };
+export const AndroidImportance = { UNKNOWN: 0, UNSPECIFIED: 0, NONE: 1, MIN: 2, LOW: 3, DEFAULT: 4, HIGH: 5, MAX: 5 };
 export const AndroidNotificationPriority = { DEFAULT: 'default', HIGH: 'high', LOW: 'low', MAX: 'max', MIN: 'min' };
 export const PermissionStatus = { GRANTED: 'granted', DENIED: 'denied', UNDETERMINED: 'undetermined' };
 
@@ -2145,7 +2215,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   }
   for (const virtualModule of activeModules) {
     const names = collectNamedImports(rawFiles, virtualModule.pattern);
-    sandpackFiles[`/${virtualModule.file}`] = { code: virtualModule.build(names) };
+    sandpackFiles[`/${virtualModule.file}`] = { code: withMissingExports(virtualModule.build(names), names) };
   }
 
   // Globales React Native : importées en premier (les import ESM sont hissés, une instruction inline arriverait trop tard).
@@ -2541,11 +2611,13 @@ function EnvModal({ initialText, onClose, onSave }) {
  * Application
  * ========================================================================== */
 
-export default function App() {
+function StudioApp() {
   const [project, setProject] = useState(null);
   const [envText, setEnvText] = useState(loadStoredEnv);
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [envRevision, setEnvRevision] = useState(0);
+  const [envNotice, setEnvNotice] = useState(null);
+  const [previewRevision, setPreviewRevision] = useState(0);
   const [device, setDevice] = useState('mobile');
   const [view, setView] = useState('preview');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -2584,6 +2656,12 @@ export default function App() {
     }
 
     runImport(async (onStatus) => {
+      if (file.size > MAX_ZIP_BYTES) {
+        throw new ImportError(
+          'ZIP_TOO_LARGE',
+          'Archive trop volumineuse (100 Mo maximum). Retirez node_modules et les dossiers de build avant de la compresser.',
+        );
+      }
       onStatus("Décompression de l'archive…");
       const zip = await JSZip.loadAsync(file);
       const entries = Object.values(zip.files).filter((entry) => !entry.dir);
@@ -2612,11 +2690,24 @@ export default function App() {
       if (selected.length < textScoped.length) warnings.push(`Projet tronqué à ${MAX_FILES} fichiers.`);
 
       const files = {};
+      let skippedLarge = 0;
+      let textBudget = MAX_TEXT_BYTES;
+      let budgetReached = false;
       for (const relPath of selected) {
         const bytes = await byPath[`${appRoot}${relPath}`].async('uint8array');
-        if (bytes.byteLength > MAX_FILE_BYTES) continue;
+        if (bytes.byteLength > MAX_FILE_BYTES) {
+          skippedLarge += 1;
+          continue;
+        }
+        if (bytes.byteLength > textBudget) {
+          budgetReached = true;
+          continue;
+        }
+        textBudget -= bytes.byteLength;
         files[relPath] = new TextDecoder('utf-8').decode(bytes);
       }
+      if (skippedLarge > 0) warnings.push(`${skippedLarge} fichier(s) ignoré(s) : taille supérieure à 2 Mo.`);
+      if (budgetReached) warnings.push('Budget mémoire du projet atteint : certains fichiers ont été omis.');
       let zipAssetBudget = TOTAL_ASSET_BYTES;
       let zipAssetCount = 0;
       for (const relPath of imageKeys) {
@@ -2639,6 +2730,10 @@ export default function App() {
       const warnings = [];
       if (result.appRoot) warnings.push(`Sous-dossier applicatif détecté : ${result.appRoot}`);
       if (result.truncated) warnings.push('Arborescence tronquée par GitHub : certains fichiers peuvent manquer.');
+      if (result.dropped > 0) warnings.push(`Projet tronqué à ${MAX_FILES} fichiers : ${result.dropped} ignoré(s).`);
+      if (result.failed > 0) {
+        warnings.push(`${result.failed} fichier(s) non téléchargé(s) : l'aperçu peut être incomplet.`);
+      }
       return buildProject(result.files, result.label, warnings);
     }, 'Import GitHub impossible. Réessayez plus tard ou utilisez un fichier ZIP.');
   };
@@ -2661,18 +2756,43 @@ export default function App() {
 
   const openFilePicker = () => fileInputRef.current?.click();
 
-  const envVars = useMemo(() => parseEnvText(envText).vars, [envText]);
+  // Une clé service_role présente dans le stockage (sauvegardée avant le blocage) n'est jamais injectée.
+  const parsedEnv = useMemo(() => parseEnvText(envText).vars, [envText]);
+  const blockedServiceKeys = useMemo(
+    () => Object.keys(parsedEnv).filter((key) => /SERVICE_ROLE/i.test(key) || isServiceRoleSecret(parsedEnv[key])),
+    [parsedEnv],
+  );
+  const envVars = useMemo(
+    () => Object.fromEntries(Object.entries(parsedEnv).filter(([key]) => !blockedServiceKeys.includes(key))),
+    [parsedEnv, blockedServiceKeys],
+  );
   const envCount = Object.keys(envVars).length;
 
-  // Recompile le projet brut à chaque changement de variables : l'aperçu reflète toujours l'environnement courant.
-  const compiled = useMemo(
-    () => (project ? buildProject(project.rawFiles, project.label, project.baseWarnings, envVars, routeOverride) : null),
-    [project, envVars, routeOverride],
-  );
+  // Recompile le projet brut à chaque changement de variables : une erreur inattendue reste contenue, sans écran blanc.
+  const compileResult = useMemo(() => {
+    if (!project) return { compiled: null, error: null };
+    try {
+      return {
+        compiled: buildProject(project.rawFiles, project.label, project.baseWarnings, envVars, routeOverride),
+        error: null,
+      };
+    } catch (err) {
+      console.error(err);
+      return {
+        compiled: null,
+        error: err instanceof ImportError ? err.message : "Erreur inattendue lors de la préparation de l'aperçu.",
+      };
+    }
+  }, [project, envVars, routeOverride]);
+  const compiled = compileResult.compiled;
+  const compileError = compileResult.error;
 
   const handleSaveEnv = (text) => {
     setEnvText(text);
-    saveStoredEnv(text);
+    const saved = saveStoredEnv(text);
+    setEnvNotice(
+      saved ? null : 'Variables appliquées pour cette session uniquement : le stockage du navigateur est indisponible.',
+    );
     setEnvRevision((revision) => revision + 1);
     setEnvModalOpen(false);
   };
@@ -2783,6 +2903,17 @@ export default function App() {
             <span className="rounded-full bg-violet-600 px-1.5 text-[11px] font-semibold text-white">{envCount}</span>
           )}
         </button>
+
+        {compiled && (
+          <button
+            type="button"
+            onClick={() => setPreviewRevision((revision) => revision + 1)}
+            className="flex items-center gap-2 rounded-lg border border-white/10 bg-zinc-800 px-3 py-2 text-sm transition hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+          >
+            <RotateCw size={16} aria-hidden="true" />
+            Relancer l'aperçu
+          </button>
+        )}
 
         {compiled && compiled.routes.length > 0 && (
           <label className="flex items-center gap-2 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-300">
@@ -2901,10 +3032,27 @@ export default function App() {
         </div>
       )}
 
+      {(envNotice || blockedServiceKeys.length > 0) && (
+        <div role="alert" className="flex flex-col gap-1 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+          {blockedServiceKeys.length > 0 && (
+            <span className="flex items-center gap-2">
+              <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+              Clé service_role ignorée ({blockedServiceKeys.join(', ')}) : elle n'est jamais injectée dans l'aperçu. Retirez-la dans Variables .env.
+            </span>
+          )}
+          {envNotice && (
+            <span className="flex items-center gap-2">
+              <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+              {envNotice}
+            </span>
+          )}
+        </div>
+      )}
+
       <main className="relative flex min-h-0 flex-1 flex-col">
         {compiled ? (
           <SandpackProvider
-            key={`${project.id}-${envRevision}-${routeOverride ?? ''}`}
+            key={`${project.id}-${envRevision}-${routeOverride ?? ''}-${previewRevision}`}
             theme="dark"
             template={compiled.template}
             files={compiled.sandpackFiles}
@@ -2923,6 +3071,18 @@ export default function App() {
               onToggleConsole={() => setConsoleOpen((open) => !open)}
             />
           </SandpackProvider>
+        ) : compileError ? (
+          <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertTriangle size={24} className="text-amber-300" aria-hidden="true" />
+            <p className="max-w-md text-sm text-zinc-300">{compileError}</p>
+            <button
+              type="button"
+              onClick={() => setProject(null)}
+              className="rounded-lg border border-white/10 px-3 py-2 text-sm hover:bg-white/10"
+            >
+              Importer un autre projet
+            </button>
+          </div>
         ) : (
           dropZone
         )}
@@ -2942,5 +3102,52 @@ export default function App() {
         )}
       </main>
     </div>
+  );
+}
+
+/**
+ * Filet de sécurité au niveau de l'application : une erreur de rendu inattendue affiche un message
+ * et un bouton de rechargement, au lieu d'un écran blanc.
+ */
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidCatch(error) {
+    console.error(error);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div role="alert" className="flex min-h-screen flex-col items-center justify-center gap-4 bg-zinc-950 p-6 text-center text-zinc-200">
+        <AlertTriangle size={28} className="text-amber-300" aria-hidden="true" />
+        <h1 className="text-lg font-semibold">Une erreur inattendue est survenue</h1>
+        <p className="max-w-md text-sm text-zinc-400">
+          Rechargez la page pour repartir d'un état propre. Vos variables mémorisées dans ce navigateur sont conservées.
+        </p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500"
+        >
+          Recharger
+        </button>
+      </div>
+    );
+  }
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <StudioApp />
+    </AppErrorBoundary>
   );
 }
