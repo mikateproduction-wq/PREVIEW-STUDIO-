@@ -49,8 +49,11 @@ const IGNORED_SEGMENTS = new Set([
 const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|tailwind\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
 
 const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt)$/i;
-const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp|gif|svg)$/i;
+// Assets binaires du projet : images et polices, transmises en Data URL.
+const BINARY_ASSET_PATTERN = /\.(png|jpe?g|webp|gif|svg|ttf|otf|woff2?)$/i;
+const FONT_FILE_PATTERN = /\.(ttf|otf|woff2?)$/i;
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
+const MAX_FONT_BYTES = 4 * 1024 * 1024;
 const MAX_ASSETS = 120;
 const TOTAL_ASSET_BYTES = 12 * 1024 * 1024;
 
@@ -97,8 +100,8 @@ const SKIPPED_DEPENDENCIES = new Set([
 ]);
 
 // Outils de build et cœur React : ignorés sans avertissement (ils ne sont pas des fonctionnalités perdues).
-const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
-const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-[a-z0-9-]+$)/;
+const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'react-native', 'expo', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
+const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@expo-google-fonts\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-[a-z0-9-]+$)/;
 
 const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
 
@@ -132,8 +135,8 @@ const TEST_FILE_PATTERN = /\.(test|spec)\.[jt]sx?$|(^|\/)eslint\.config\.[cm]?js
 function isIgnoredPath(path) {
   if (path.split('/').some((segment) => IGNORED_SEGMENTS.has(segment))) return true;
   if (IGNORED_FILE_PATTERN.test(path) || TEST_FILE_PATTERN.test(path)) return true;
-  // Fichiers texte et images (png, jpg, webp) conservés ; vidéos, polices et autres binaires ignorés.
-  return !TEXT_FILE_PATTERN.test(path) && !IMAGE_FILE_PATTERN.test(path);
+  // Fichiers texte, images et polices (ttf, otf, woff) conservés ; vidéos et autres binaires ignorés.
+  return !TEXT_FILE_PATTERN.test(path) && !BINARY_ASSET_PATTERN.test(path);
 }
 
 /**
@@ -258,41 +261,767 @@ const EXPO_ROUTER_MOCK_FILE = '__expo_router.js';
 // La navigation est simulée (aucune route réelle), ce qui suffit pour prévisualiser l'interface.
 const EXPO_ROUTER_MOCK = `import React from 'react';
 
-const noop = () => {};
-export const router = {
-  push: noop,
-  replace: noop,
-  back: noop,
-  navigate: noop,
-  setParams: noop,
-  dismiss: noop,
-  dismissAll: noop,
-  canGoBack: () => false,
+/*
+ * Navigation simulée d'expo-router : historique, onglets, paramètres dynamiques et en-têtes.
+ * Les écrans et les layouts sont fournis par PreviewRouterShell, généré par le studio à partir de app/.
+ */
+var table = null;
+var history = [];
+var index = -1;
+var listeners = new Set();
+
+var OutletContext = React.createContext(null);
+var LayoutContext = React.createContext({ dir: '', stack: null });
+var ScreenContext = React.createContext(null);
+
+var HEADER_STYLE = {
+  display: 'flex',
+  alignItems: 'center',
+  height: 44,
+  minHeight: 44,
+  padding: '0 12px',
+  background: '#ffffff',
+  borderBottom: '1px solid rgba(0,0,0,0.08)',
+  color: '#000000',
+  flexShrink: 0,
+  position: 'relative',
+  zIndex: 1,
+  fontFamily: 'system-ui, sans-serif',
 };
 
-export const useRouter = () => router;
-export const useLocalSearchParams = () => ({});
-export const useGlobalSearchParams = () => ({});
-export const useSegments = () => [];
-export const usePathname = () => '/';
-export const useNavigation = () => ({ setOptions: noop, addListener: () => noop, navigate: noop, goBack: noop });
-export const useFocusEffect = (effect) =>
-  React.useEffect(() => {
-    const cleanup = effect();
-    return typeof cleanup === 'function' ? cleanup : undefined;
+function noop() {}
+
+function emit() {
+  listeners.forEach(function (listener) {
+    listener();
+  });
+}
+
+function subscribe(listener) {
+  listeners.add(listener);
+  return function () {
+    listeners.delete(listener);
+  };
+}
+
+function getEntry() {
+  return index < 0 ? null : history[index];
+}
+
+function isGroupSegment(segment) {
+  return segment.charAt(0) === '(' && segment.charAt(segment.length - 1) === ')';
+}
+
+function normalizePath(path) {
+  var parts = String(path || '/')
+    .split('/')
+    .filter(function (part) {
+      return part.length > 0 && !isGroupSegment(part);
+    });
+  return '/' + parts.join('/');
+}
+
+function decodeSafe(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (error) {
+    return text;
+  }
+}
+
+function parseQuery(query) {
+  var out = {};
+  String(query || '')
+    .split('&')
+    .forEach(function (pair) {
+      if (!pair) return;
+      var eq = pair.indexOf('=');
+      var key = decodeSafe(eq >= 0 ? pair.slice(0, eq) : pair);
+      if (key) out[key] = eq >= 0 ? decodeSafe(pair.slice(eq + 1)) : '';
+    });
+  return out;
+}
+
+function encodeQuery(params) {
+  return Object.keys(params)
+    .filter(function (key) {
+      return params[key] !== undefined && params[key] !== null;
+    })
+    .map(function (key) {
+      return encodeURIComponent(key) + '=' + encodeURIComponent(String(params[key]));
+    })
+    .join('&');
+}
+
+function parseHref(input) {
+  if (input && typeof input === 'object') {
+    var params = Object.assign({}, input.params || {});
+    var segments = String(input.pathname || '/')
+      .split('/')
+      .map(function (segment) {
+        if (segment.charAt(0) !== '[' || segment.charAt(segment.length - 1) !== ']') return segment;
+        var name = segment.slice(1, -1).replace('...', '');
+        if (params[name] === undefined) return segment;
+        var value = String(params[name]);
+        delete params[name];
+        return value;
+      });
+    return { path: segments.join('/') || '/', query: encodeQuery(params) };
+  }
+  var text = String(input || '/');
+  var hash = text.indexOf('#');
+  if (hash >= 0) text = text.slice(0, hash);
+  var question = text.indexOf('?');
+  if (question >= 0) return { path: text.slice(0, question), query: text.slice(question + 1) };
+  return { path: text, query: '' };
+}
+
+function matchRoute(path) {
+  var parts = normalizePath(path)
+    .split('/')
+    .filter(function (part) {
+      return part.length > 0;
+    });
+  var best = null;
+  table.routes.forEach(function (route) {
+    var params = {};
+    var position = 0;
+    var dynamic = 0;
+    var ok = true;
+    for (var p = 0; p < route.pattern.length && ok; p++) {
+      var seg = route.pattern[p];
+      if (seg.t === 'cat') {
+        var rest = parts.slice(position);
+        if (rest.length === 0 && !seg.opt) {
+          ok = false;
+          break;
+        }
+        params[seg.n] = rest.map(decodeSafe).join('/');
+        dynamic += 1;
+        position = parts.length;
+        break;
+      }
+      if (position >= parts.length) {
+        ok = false;
+        break;
+      }
+      if (seg.t === 'dyn') {
+        params[seg.n] = decodeSafe(parts[position]);
+        dynamic += 1;
+      } else if (parts[position] !== seg.v) {
+        ok = false;
+        break;
+      }
+      position += 1;
+    }
+    if (!ok || position !== parts.length) return;
+    var score = dynamic * 1000 - route.pattern.length;
+    if (!best || score < best.score) best = { route: route, params: params, score: score };
+  });
+  return best;
+}
+
+function resolveEntry(entry) {
+  var path = entry ? entry.path : '/';
+  var query = entry ? entry.query : '';
+  var match = table ? matchRoute(path) : null;
+  return {
+    path: normalizePath(path),
+    route: match ? match.route : null,
+    params: Object.assign(parseQuery(query), match ? match.params : {}),
+  };
+}
+
+function useStoreEntry() {
+  if (typeof React.useSyncExternalStore === 'function') {
+    return React.useSyncExternalStore(subscribe, getEntry, getEntry);
+  }
+  var state = React.useState(getEntry);
+  React.useEffect(function () {
+    return subscribe(function () {
+      state[1](getEntry());
+    });
   }, []);
-export const Link = ({ href, children, ...props }) =>
-  React.createElement(
+  return state[0];
+}
+
+function useLocation() {
+  var entry = useStoreEntry();
+  return React.useMemo(
+    function () {
+      return resolveEntry(entry);
+    },
+    [entry],
+  );
+}
+
+function navigate(input, mode) {
+  if (!table) return;
+  var parsed = parseHref(input);
+  var next = { path: normalizePath(parsed.path), query: parsed.query };
+  var current = getEntry();
+  if (current && current.path === next.path && current.query === next.query) return;
+  if (mode === 'replace' && index >= 0) {
+    history = history.slice();
+    history[index] = next;
+  } else {
+    history = history.slice(0, index + 1).concat([next]);
+    index = history.length - 1;
+  }
+  emit();
+}
+
+function goBack() {
+  if (index > 0) {
+    index -= 1;
+    emit();
+  }
+}
+
+export function configurePreviewRouter(config) {
+  table = {
+    initial: normalizePath(config.initial || '/'),
+    routes: config.routes || [],
+    layouts: config.layouts || {},
+    rootStack: config.rootStack || {},
+  };
+  history = [{ path: table.initial, query: '' }];
+  index = 0;
+  emit();
+}
+
+export const router = {
+  push: function (href) {
+    navigate(href, 'push');
+  },
+  navigate: function (href) {
+    navigate(href, 'push');
+  },
+  replace: function (href) {
+    navigate(href, 'replace');
+  },
+  dismissTo: function (href) {
+    navigate(href, 'replace');
+  },
+  back: goBack,
+  dismiss: goBack,
+  canGoBack: function () {
+    return index > 0;
+  },
+  canDismiss: function () {
+    return index > 0;
+  },
+  dismissAll: function () {
+    if (table) configurePreviewRouter(table);
+  },
+  setParams: function (params) {
+    var current = getEntry();
+    if (!current) return;
+    var merged = Object.assign(parseQuery(current.query), params || {});
+    navigate({ pathname: current.path, params: merged }, 'replace');
+  },
+  prefetch: function () {
+    return Promise.resolve();
+  },
+  reload: noop,
+  setOptions: noop,
+  isReady: function () {
+    return true;
+  },
+};
+
+export function useRouter() {
+  return router;
+}
+
+export function useLocalSearchParams() {
+  var ctx = React.useContext(ScreenContext);
+  return ctx ? ctx.params : {};
+}
+
+export function useGlobalSearchParams() {
+  return useLocalSearchParams();
+}
+
+export function useSegments() {
+  var ctx = React.useContext(ScreenContext);
+  return ctx && ctx.route ? ctx.route.key.split('/') : [];
+}
+
+export function usePathname() {
+  var ctx = React.useContext(ScreenContext);
+  return ctx ? ctx.path : '/';
+}
+
+export function useRootNavigationState() {
+  return { key: 'preview', index: 0, routes: [], routeNames: [], stale: false, type: 'stack' };
+}
+
+export function useNavigation() {
+  return {
+    setOptions: noop,
+    setParams: function (params) {
+      router.setParams(params);
+    },
+    navigate: function (href) {
+      navigate(href, 'push');
+    },
+    push: function (href) {
+      navigate(href, 'push');
+    },
+    replace: function (href) {
+      navigate(href, 'replace');
+    },
+    goBack: goBack,
+    canGoBack: function () {
+      return index > 0;
+    },
+    dispatch: noop,
+    isFocused: function () {
+      return true;
+    },
+    getParent: function () {
+      return undefined;
+    },
+    getState: function () {
+      return { routes: [], index: 0 };
+    },
+    addListener: function () {
+      return noop;
+    },
+    removeListener: noop,
+    reset: noop,
+  };
+}
+
+export function useIsFocused() {
+  return true;
+}
+
+export function useFocusEffect(effect) {
+  React.useEffect(
+    function () {
+      var cleanup = effect();
+      return typeof cleanup === 'function' ? cleanup : undefined;
+    },
+    [effect],
+  );
+}
+
+export const Link = React.forwardRef(function Link(props, ref) {
+  var href = props.href;
+  var children = props.children;
+  var replace = props.replace;
+  var target = typeof href === 'string' ? href : href && href.pathname ? String(href.pathname) : '/';
+  function activate(event, own) {
+    if (typeof own === 'function') own(event);
+    if (event && event.defaultPrevented) return;
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    navigate(href, replace ? 'replace' : 'push');
+  }
+  if (props.asChild && React.isValidElement(children)) {
+    var childProps = children.props || {};
+    return React.cloneElement(children, {
+      onPress: function (event) {
+        activate(event, childProps.onPress);
+      },
+      onClick: function (event) {
+        activate(event, childProps.onClick);
+      },
+    });
+  }
+  return React.createElement(
     'a',
-    { href: typeof href === 'string' ? href : '#', onClick: (event) => event.preventDefault(), ...props },
+    {
+      href: target,
+      ref: ref,
+      style: { color: 'inherit', textDecoration: 'none' },
+      onClick: function (event) {
+        activate(event, props.onClick);
+      },
+    },
     children,
   );
-export const Redirect = () => null;
-const Passthrough = ({ children }) => React.createElement(React.Fragment, null, children);
-const Screen = () => null;
-export const Stack = Object.assign(Passthrough, { Screen });
-export const Tabs = Object.assign(Passthrough, { Screen });
-export const Slot = Passthrough;
+});
+
+export function Redirect(props) {
+  var href = props.href;
+  React.useEffect(
+    function () {
+      navigate(href, 'replace');
+    },
+    [JSON.stringify(href)],
+  );
+  return null;
+}
+
+function screenConfigFor(config, route, dir) {
+  if (!config || !config.screens || !route) return {};
+  var rel = dir && route.key.indexOf(dir + '/') === 0 ? route.key.slice(dir.length + 1) : route.key;
+  var parts = rel.split('/');
+  for (var n = parts.length; n >= 1; n--) {
+    var name = parts.slice(0, n).join('/');
+    if (config.screens[name]) return config.screens[name];
+  }
+  return {};
+}
+
+function lastSegment(route) {
+  if (!route) return '';
+  var parts = route.key.split('/');
+  return parts[parts.length - 1];
+}
+
+function capitalize(text) {
+  var value = String(text || '');
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function resolveOptions(value, arg) {
+  if (typeof value === 'function') {
+    try {
+      return value(arg) || {};
+    } catch (error) {
+      return {};
+    }
+  }
+  return value && typeof value === 'object' ? value : {};
+}
+
+function collectScreenConfigs(children) {
+  var out = [];
+  React.Children.forEach(children, function (child) {
+    if (!React.isValidElement(child)) return;
+    if (child.type === React.Fragment) {
+      out = out.concat(collectScreenConfigs(child.props.children));
+      return;
+    }
+    if (child.props && typeof child.props.name === 'string') {
+      out.push({ name: child.props.name, options: child.props.options });
+    }
+  });
+  return out;
+}
+
+function tabItems(dir, configs) {
+  var items = [];
+  var seen = {};
+  function add(route, name, options) {
+    if (!route || seen[route.key]) return;
+    seen[route.key] = true;
+    items.push({
+      route: route,
+      name: name,
+      options: resolveOptions(options, { route: { name: name }, navigation: {} }),
+    });
+  }
+  var prefix = dir ? dir + '/' : '';
+  configs.forEach(function (config) {
+    var target =
+      table.routes.find(function (route) {
+        return route.dir === dir && route.base === config.name;
+      }) ||
+      table.routes.find(function (route) {
+        return route.dir === prefix + config.name && route.base === 'index';
+      });
+    add(target, config.name, config.options);
+  });
+  table.routes.forEach(function (route) {
+    if (route.dir === dir) add(route, route.base, undefined);
+  });
+  return items;
+}
+
+function headerTitle(options, name) {
+  return typeof options.title === 'string' ? options.title : capitalize(name);
+}
+
+function tabLabel(options, name) {
+  if (typeof options.tabBarLabel === 'string') return options.tabBarLabel;
+  return headerTitle(options, name);
+}
+
+function renderIcon(options, focused, color) {
+  if (typeof options.tabBarIcon !== 'function') return null;
+  try {
+    return options.tabBarIcon({ focused: focused, color: color, size: 24 }) || null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function Header(props) {
+  var canBack = router.canGoBack();
+  return React.createElement(
+    'div',
+    { style: HEADER_STYLE },
+    React.createElement(
+      'button',
+      {
+        type: 'button',
+        onClick: goBack,
+        disabled: !canBack,
+        'aria-label': 'Retour',
+        style: {
+          background: 'none',
+          border: 'none',
+          color: '#007aff',
+          fontSize: 17,
+          padding: 0,
+          minWidth: 64,
+          textAlign: 'left',
+          cursor: canBack ? 'pointer' : 'default',
+          opacity: canBack ? 1 : 0,
+        },
+      },
+      '‹ Retour',
+    ),
+    React.createElement(
+      'span',
+      {
+        style: {
+          position: 'absolute',
+          left: 64,
+          right: 64,
+          top: 0,
+          bottom: 0,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: 17,
+          fontWeight: 600,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          pointerEvents: 'none',
+        },
+      },
+      props.title,
+    ),
+  );
+}
+
+function FramedScreen(props) {
+  if (!props.header) return React.createElement(React.Fragment, null, props.children);
+  return React.createElement(
+    'div',
+    { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } },
+    React.createElement(Header, { title: props.header }),
+    React.createElement(
+      'div',
+      { style: { position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' } },
+      props.children,
+    ),
+  );
+}
+
+function StackScreen(props) {
+  var options = screenConfigFor(props.config, props.route, props.dir);
+  var configured = props.config && props.config.headerShown !== undefined ? props.config.headerShown : true;
+  var shown = options.headerShown !== undefined ? options.headerShown : configured;
+  var title = typeof options.title === 'string' ? options.title : lastSegment(props.route);
+  return React.createElement(FramedScreen, { header: shown && props.route ? title : null }, props.children);
+}
+
+function StackRoot() {
+  var outlet = React.useContext(OutletContext);
+  var layout = React.useContext(LayoutContext);
+  var loc = useLocation();
+  return React.createElement(StackScreen, { config: layout.stack, dir: layout.dir, route: loc.route }, outlet);
+}
+
+function TabsRoot(props) {
+  var outlet = React.useContext(OutletContext);
+  var layout = React.useContext(LayoutContext);
+  var loc = useLocation();
+  var screenOptions = resolveOptions(props.screenOptions, {});
+  var items = tabItems(layout.dir, collectScreenConfigs(props.children));
+  var activeItem = null;
+  items.forEach(function (item) {
+    if (loc.route && item.route.key === loc.route.key) activeItem = item;
+  });
+  var activeOptions = activeItem ? activeItem.options : {};
+  var headerShown =
+    activeOptions.headerShown !== undefined
+      ? activeOptions.headerShown
+      : screenOptions.headerShown !== undefined
+        ? screenOptions.headerShown
+        : true;
+  var active = screenOptions.tabBarActiveTintColor || '#007aff';
+  var inactive = screenOptions.tabBarInactiveTintColor || '#8e8e93';
+  var barStyle = screenOptions.tabBarStyle && typeof screenOptions.tabBarStyle === 'object' ? screenOptions.tabBarStyle : {};
+  var visible = items.filter(function (item) {
+    return item.options.href !== null;
+  });
+  var showBar = barStyle.display !== 'none' && visible.length > 0;
+
+  return React.createElement(
+    'div',
+    { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } },
+    React.createElement(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' } },
+      headerShown && activeItem ? React.createElement(Header, { title: headerTitle(activeOptions, activeItem.name) }) : null,
+      React.createElement('div', { style: { position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' } }, outlet),
+    ),
+    showBar
+      ? React.createElement(
+          'nav',
+          {
+            role: 'tablist',
+            style: {
+              display: 'flex',
+              flexShrink: 0,
+              alignItems: 'stretch',
+              backgroundColor: barStyle.backgroundColor || '#ffffff',
+              borderTop: '1px solid ' + (barStyle.borderTopColor || 'rgba(0,0,0,0.12)'),
+              height: typeof barStyle.height === 'number' ? barStyle.height : 56,
+            },
+          },
+          visible.map(function (item) {
+            var focused = Boolean(loc.route) && item.route.key === loc.route.key;
+            var color = focused ? active : inactive;
+            var label = tabLabel(item.options, item.name);
+            return React.createElement(
+              'button',
+              {
+                key: item.route.key,
+                type: 'button',
+                role: 'tab',
+                'aria-selected': focused,
+                'aria-label': label,
+                onClick: function () {
+                  navigate(item.route.href, 'replace');
+                },
+                style: {
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 2,
+                  padding: '6px 2px',
+                  background: 'none',
+                  border: 'none',
+                  color: color,
+                  cursor: 'pointer',
+                },
+              },
+              renderIcon(item.options, focused, color),
+              screenOptions.tabBarShowLabel === false
+                ? null
+                : React.createElement(
+                    'span',
+                    {
+                      style: {
+                        maxWidth: '100%',
+                        fontSize: 10,
+                        lineHeight: '12px',
+                        fontWeight: 500,
+                        color: color,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    label,
+                  ),
+            );
+          }),
+        )
+      : null,
+  );
+}
+
+function ScreenConfig() {
+  return null;
+}
+
+StackRoot.Screen = ScreenConfig;
+TabsRoot.Screen = ScreenConfig;
+
+export const Stack = StackRoot;
+export const Tabs = TabsRoot;
+
+export function Slot() {
+  var outlet = React.useContext(OutletContext);
+  return outlet || null;
+}
+
+function NotFoundView(path, initial) {
+  return React.createElement(
+    'div',
+    {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 12,
+        height: '100%',
+        padding: 24,
+        color: '#000000',
+        fontFamily: 'system-ui, sans-serif',
+        textAlign: 'center',
+      },
+    },
+    React.createElement('p', { style: { margin: 0, fontSize: 15 } }, 'Écran introuvable : ' + path),
+    React.createElement(
+      'button',
+      {
+        type: 'button',
+        onClick: function () {
+          navigate(initial, 'replace');
+        },
+        style: {
+          padding: '8px 14px',
+          borderRadius: 8,
+          border: '1px solid rgba(0,0,0,0.15)',
+          background: '#ffffff',
+          color: '#007aff',
+          fontSize: 14,
+          cursor: 'pointer',
+        },
+      },
+      "Revenir à l'écran de départ",
+    ),
+  );
+}
+
+function renderRoute(route) {
+  var screen = route.component
+    ? React.createElement(route.component)
+    : React.createElement('div', { style: { padding: 16, color: '#000000' } }, 'Aucun export par défaut : ' + route.key);
+  var outlet = screen;
+  for (var i = route.layoutDirs.length - 1; i >= 0; i--) {
+    var dir = route.layoutDirs[i];
+    var layout = table.layouts[dir];
+    if (!layout || !layout.component) continue;
+    outlet = React.createElement(
+      OutletContext.Provider,
+      { value: outlet },
+      React.createElement(
+        LayoutContext.Provider,
+        { value: { dir: dir, stack: layout.stack } },
+        React.createElement(layout.component),
+      ),
+    );
+  }
+  return React.createElement(StackScreen, { config: table.rootStack, dir: '', route: route }, outlet);
+}
+
+export function PreviewRouterShell() {
+  var loc = useLocation();
+  var content = null;
+  if (table && loc.route) {
+    content = renderRoute(loc.route);
+  } else if (table) {
+    content = NotFoundView(loc.path, table.initial);
+  }
+  return React.createElement(ScreenContext.Provider, { value: loc }, content);
+}
+
 export default router;
 `;
 
@@ -910,27 +1639,141 @@ export function Image(props) {
 export default Image;
 `;
 
-const EXPO_FONT_MOCK = `export function useFonts() {
-  return [true, null];
+const EXPO_FONT_MOCK = `import React from 'react';
+
+/*
+ * expo-font : chargement réel des polices du projet (Data URL) via l'API FontFace.
+ * Jamais bloquant : en cas d'échec ou de délai dépassé, l'écran s'affiche avec la police de secours.
+ */
+var FONT_TIMEOUT_MS = 4000;
+var fonts = {};
+
+// Une source de police est une Data URL, un blob ou une URL. Un simple nom de famille n'est pas à charger.
+function isFontSource(text) {
+  return text.indexOf('data:') === 0 || text.indexOf('blob:') === 0 || text.indexOf('http') === 0 || text.charAt(0) === '/';
 }
 
-export function loadAsync() {
+function sourceOf(value) {
+  var candidate = null;
+  if (typeof value === 'string') candidate = value;
+  else if (value && typeof value === 'object' && typeof value.uri === 'string') candidate = value.uri;
+  else if (value && typeof value === 'object' && typeof value.default === 'string') candidate = value.default;
+  return candidate && isFontSource(candidate) ? candidate : null;
+}
+
+function normalizeMap(nameOrMap, source) {
+  if (typeof nameOrMap === 'string') {
+    var single = {};
+    single[nameOrMap] = source;
+    return single;
+  }
+  return nameOrMap || {};
+}
+
+function loadOne(family, value) {
+  var existing = fonts[family];
+  if (existing) return existing.promise;
+  var src = sourceOf(value);
+  if (!src || typeof FontFace === 'undefined' || typeof document === 'undefined') {
+    // Police déjà disponible côté navigateur (nom seul) : rien à charger.
+    fonts[family] = { status: 'loaded', promise: Promise.resolve() };
+    return fonts[family].promise;
+  }
+  var entry = { status: 'loading', promise: null };
+  fonts[family] = entry;
+  var attempt = new Promise(function (resolve, reject) {
+    var face = new FontFace(family, 'url("' + src + '")');
+    face.load().then(function (loaded) {
+      document.fonts.add(loaded);
+      resolve();
+    }, reject);
+  });
+  entry.promise = attempt.then(
+    function () {
+      entry.status = 'loaded';
+    },
+    function (error) {
+      entry.status = 'error';
+      console.warn('[preview] police non chargée : ' + family, error);
+    },
+  );
+  return entry.promise;
+}
+
+export function loadAsync(nameOrMap, source) {
+  var map = normalizeMap(nameOrMap, source);
+  return Promise.all(
+    Object.keys(map).map(function (name) {
+      return loadOne(name, map[name]);
+    }),
+  ).then(function () {
+    return undefined;
+  });
+}
+
+function allLoaded(map) {
+  return Object.keys(map).every(function (name) {
+    return fonts[name] !== undefined && fonts[name].status === 'loaded';
+  });
+}
+
+export function useFonts(nameOrMap, source) {
+  var map = normalizeMap(nameOrMap, source);
+  var key = Object.keys(map)
+    .sort()
+    .map(function (name) {
+      return name + '=' + (sourceOf(map[name]) ? 'src' : 'name');
+    })
+    .join('|');
+  var state = React.useState(function () {
+    return allLoaded(map);
+  });
+  var loaded = state[0];
+  var setLoaded = state[1];
+  React.useEffect(
+    function () {
+      var cancelled = false;
+      var timer = setTimeout(function () {
+        if (!cancelled) setLoaded(true);
+      }, FONT_TIMEOUT_MS);
+      loadAsync(map).then(function () {
+        if (cancelled) return;
+        clearTimeout(timer);
+        setLoaded(true);
+      });
+      return function () {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    },
+    [key],
+  );
+  return [loaded, null];
+}
+
+export function isLoaded(name) {
+  return Boolean(fonts[name] && fonts[name].status === 'loaded');
+}
+
+export function isLoading(name) {
+  return Boolean(fonts[name] && fonts[name].status === 'loading');
+}
+
+export function unloadAsync(names) {
+  var list = typeof names === 'string' ? [names] : names || [];
+  list.forEach(function (name) {
+    delete fonts[name];
+  });
   return Promise.resolve();
-}
-
-export function isLoaded() {
-  return true;
-}
-
-export function isLoading() {
-  return false;
 }
 
 export function processFontFamily(name) {
   return name;
 }
 
-export default { useFonts, loadAsync, isLoaded, isLoading, processFontFamily };
+export const FontDisplay = { AUTO: 'auto', BLOCK: 'block', SWAP: 'swap', FALLBACK: 'fallback', OPTIONAL: 'optional' };
+
+export default { useFonts, loadAsync, isLoaded, isLoading, unloadAsync, processFontFamily, FontDisplay };
 `;
 
 const EXPO_SPLASH_SCREEN_MOCK = `export function preventAutoHideAsync() {
@@ -1095,6 +1938,7 @@ export default ChartPlaceholder;
 
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
+  { pattern: '@expo-google-fonts', file: '__google_fonts.js', build: (names) => buildGoogleFontsModule(names) },
   { pattern: 'react-native-chart-kit', file: '__chart_kit.js', build: () => CHART_KIT_MOCK },
   { pattern: 'react-native-safe-area-context', file: '__safe_area.js', build: () => SAFE_AREA_MOCK },
   { pattern: 'expo-linear-gradient', file: '__linear_gradient.js', build: () => LINEAR_GRADIENT_MOCK },
@@ -1155,13 +1999,29 @@ function packageName(specifier) {
  * Paquets importés par le projet, exclus de npm et sans mock dédié : un mock générique sera généré.
  * Les paquets cœur (react, react-dom, react-native-web…) ne sont jamais concernés.
  */
+/** Vrai si le paquet (ou un sous-chemin) est couvert par un mock dédié de VIRTUAL_MODULES. */
+function isDedicatedPackage(name, dedicatedPatterns) {
+  return dedicatedPatterns.some((pattern) => name === pattern || name.startsWith(`${pattern}/`));
+}
+
+/**
+ * Mock des polices Google (@expo-google-fonts/*) : chaque nom importé devient une chaîne désignant
+ * la famille. Sans fichier de police, expo-font la considère comme chargée et la police de secours s'applique.
+ */
+function buildGoogleFontsModule(names) {
+  const declarations = names
+    .filter((name) => VIRTUAL_IDENTIFIER.test(name) && name !== 'default')
+    .map((name) => `export const ${name} = ${JSON.stringify(name)};`);
+  return `${declarations.join('\n')}\nexport default {};\n`;
+}
+
 function collectExcludedImports(rawFiles, dedicatedPatterns) {
   const found = new Set();
   for (const [path, code] of Object.entries(rawFiles)) {
     if (!/\.(jsx?|tsx?)$/.test(path)) continue;
     for (const match of code.matchAll(IMPORT_SPECIFIER_PATTERN)) {
       const name = packageName(match[2]);
-      if (CORE_PACKAGES.has(name) || dedicatedPatterns.includes(name)) continue;
+      if (CORE_PACKAGES.has(name) || isDedicatedPackage(name, dedicatedPatterns)) continue;
       if (SKIPPED_DEPENDENCIES.has(name) || SKIPPED_DEPENDENCY_PATTERN.test(name)) found.add(name);
     }
   }
@@ -1241,6 +2101,151 @@ function findRouterEntry(rawFiles) {
   return paths
     .filter((path) => /^app\/.+\.(tsx|jsx)$/.test(path) && !/(^|\/)(_layout|\+not-found)\.[jt]sx?$/.test(path))
     .sort((a, b) => a.localeCompare(b))[0];
+}
+
+/**
+ * Lit la configuration des écrans d'un layout Stack par analyse statique du source :
+ * headerShown et title par écran, headerShown par défaut. Le layout racine n'est jamais rendu,
+ * seule cette configuration sert à l'en-tête des écrans.
+ */
+function staticStackConfig(source) {
+  const config = { screens: {}, headerShown: undefined };
+  if (typeof source !== 'string') return config;
+
+  for (const match of source.matchAll(/<Stack\.Screen\b([\s\S]*?)\/>/g)) {
+    const attributes = match[1];
+    const name = /\bname\s*=\s*["']([^"']+)["']/.exec(attributes);
+    if (!name) continue;
+    const entry = {};
+    const shown = /headerShown\s*:\s*(true|false)/.exec(attributes);
+    if (shown) entry.headerShown = shown[1] === 'true';
+    const title = /\btitle\s*:\s*["']([^"']+)["']/.exec(attributes);
+    if (title) entry.title = title[1];
+    config.screens[name[1]] = entry;
+  }
+
+  const stackTag = /<Stack\b(?!\.)[^>]*?screenOptions\s*=\s*\{\{([^}]*)\}\}/.exec(source);
+  if (stackTag) {
+    const shown = /headerShown\s*:\s*(true|false)/.exec(stackTag[1]);
+    if (shown) config.headerShown = shown[1] === 'true';
+  }
+  return config;
+}
+
+/**
+ * Table de navigation pour Expo Router : chaque écran de app/ avec son motif d'URL,
+ * les layouts de groupe rendus (ex. (tabs)/_layout) et la configuration du layout racine.
+ */
+function buildRouterTable(rawFiles, entryPath) {
+  const appFiles = Object.keys(rawFiles).filter((path) => /^app\/.+\.(tsx|jsx|ts|js)$/.test(path));
+
+  const layoutByDir = {};
+  for (const path of appFiles) {
+    if (!/(^|\/)_layout\.[jt]sx?$/.test(path)) continue;
+    const relative = path.slice(4);
+    const dir = relative.includes('/') ? relative.slice(0, relative.lastIndexOf('/')) : '';
+    layoutByDir[dir] = path;
+  }
+
+  const routes = appFiles
+    .filter((path) => !ROUTE_EXCLUDE_PATTERN.test(path.slice(4)))
+    .sort((a, b) => a.localeCompare(b))
+    .map((path) => {
+      const key = path.slice(4).replace(/\.(tsx|jsx|ts|js)$/, '');
+      const segments = key.split('/');
+      const base = segments[segments.length - 1];
+      const dir = segments.slice(0, -1).join('/');
+
+      const urlSegments = segments.filter((segment) => !(segment.startsWith('(') && segment.endsWith(')')));
+      if (urlSegments[urlSegments.length - 1] === 'index') urlSegments.pop();
+
+      const pattern = urlSegments.map((segment) => {
+        const optionalCatchAll = /^\[\[\.\.\.([^\]]+)\]\]$/.exec(segment);
+        if (optionalCatchAll) return { t: 'cat', n: optionalCatchAll[1], opt: true };
+        const catchAll = /^\[\.\.\.([^\]]+)\]$/.exec(segment);
+        if (catchAll) return { t: 'cat', n: catchAll[1], opt: false };
+        const dynamic = /^\[([^\]]+)\]$/.exec(segment);
+        if (dynamic) return { t: 'dyn', n: dynamic[1] };
+        return { t: 'st', v: segment };
+      });
+
+      const dirParts = dir ? dir.split('/') : [];
+      const layoutDirs = [];
+      for (let depth = 1; depth <= dirParts.length; depth += 1) {
+        const ancestor = dirParts.slice(0, depth).join('/');
+        if (layoutByDir[ancestor] !== undefined) layoutDirs.push(ancestor);
+      }
+
+      return {
+        key,
+        dir,
+        base,
+        href: `/${urlSegments.join('/')}`,
+        pattern,
+        layoutDirs,
+        file: path,
+      };
+    });
+
+  const layouts = {};
+  for (const [dir, path] of Object.entries(layoutByDir)) {
+    if (dir === '') continue;
+    layouts[dir] = { file: path, stack: staticStackConfig(rawFiles[path]) };
+  }
+
+  const routeFor = (path) => routes.find((route) => route.file === path);
+  const initialRoute = routeFor(entryPath) ?? routeFor(findRouterEntry(rawFiles)) ?? routes[0];
+
+  return {
+    routes,
+    layouts,
+    rootStack: staticStackConfig(layoutByDir[''] ? rawFiles[layoutByDir['']] : undefined),
+    initial: initialRoute ? initialRoute.href : '/',
+  };
+}
+
+/**
+ * Code généré pour le shell Expo Router : imports des écrans et layouts, table de routes
+ * et élément rendu. Tous les écrans sont importés au démarrage pour que la navigation soit complète.
+ */
+function buildRouterSetup(routerTable) {
+  const moduleIds = new Map();
+  const moduleImports = [];
+  const moduleRef = (file) => {
+    if (!moduleIds.has(file)) {
+      const id = `PreviewModule${moduleIds.size}`;
+      moduleIds.set(file, id);
+      moduleImports.push(`import * as ${id} from ${JSON.stringify(`./${stripExtension(file)}`)};`);
+    }
+    return moduleIds.get(file);
+  };
+
+  const routeLines = routerTable.routes.map(
+    (route) =>
+      `    { key: ${JSON.stringify(route.key)}, dir: ${JSON.stringify(route.dir)}, base: ${JSON.stringify(route.base)}, href: ${JSON.stringify(route.href)}, pattern: ${JSON.stringify(route.pattern)}, layoutDirs: ${JSON.stringify(route.layoutDirs)}, component: ${moduleRef(route.file)}.default },`,
+  );
+  const layoutLines = Object.entries(routerTable.layouts).map(
+    ([dir, layout]) =>
+      `    ${JSON.stringify(dir)}: { stack: ${JSON.stringify(layout.stack)}, component: ${moduleRef(layout.file)}.default },`,
+  );
+
+  return {
+    imports: [
+      ...moduleImports,
+      "import { PreviewRouterShell, configurePreviewRouter } from './__expo_router.js';",
+    ].join('\n'),
+    body: `configurePreviewRouter({
+  initial: ${JSON.stringify(routerTable.initial)},
+  rootStack: ${JSON.stringify(routerTable.rootStack)},
+  routes: [
+${routeLines.join('\n')}
+  ],
+  layouts: {
+${layoutLines.join('\n')}
+  },
+});`,
+    element: '<PreviewRouterShell />',
+  };
 }
 
 function filePriority(path) {
@@ -1351,6 +2356,10 @@ async function githubJson(url) {
  * ========================================================================== */
 
 const MIME_BY_EXTENSION = {
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -1358,6 +2367,11 @@ const MIME_BY_EXTENSION = {
   gif: 'image/gif',
   svg: 'image/svg+xml',
 };
+
+/** Taille maximale d'un asset binaire : polices jusqu'à 4 Mo, images jusqu'à 1,5 Mo. */
+function maxBinaryBytes(path) {
+  return FONT_FILE_PATTERN.test(path) ? MAX_FONT_BYTES : MAX_IMAGE_BYTES;
+}
 
 function imageMime(path) {
   const extension = path.split('.').pop().toLowerCase();
@@ -1402,10 +2416,10 @@ async function importFromGithub(input, onStatus) {
 
   const blobNodes = tree.tree.filter((node) => node.type === 'blob' && !isIgnoredPath(node.path));
   const blobPaths = blobNodes
-    .filter((node) => !IMAGE_FILE_PATTERN.test(node.path) && (node.size ?? 0) <= MAX_FILE_BYTES)
+    .filter((node) => !BINARY_ASSET_PATTERN.test(node.path) && (node.size ?? 0) <= MAX_FILE_BYTES)
     .map((node) => node.path);
   const imagePaths = blobNodes
-    .filter((node) => IMAGE_FILE_PATTERN.test(node.path) && (node.size ?? 0) <= MAX_IMAGE_BYTES)
+    .filter((node) => BINARY_ASSET_PATTERN.test(node.path) && (node.size ?? 0) <= maxBinaryBytes(node.path))
     .map((node) => node.path);
 
   const rawUrl = (path) =>
@@ -2004,7 +3018,7 @@ function providerStem(item) {
 /** Stems des fichiers du projet importés par le fichier source d'un Provider. */
 function importedStems(stem, rawFiles) {
   const path = Object.keys(rawFiles).find((candidate) => stripExtension(candidate) === stem);
-  if (!path || IMAGE_FILE_PATTERN.test(path)) return [];
+  if (!path || BINARY_ASSET_PATTERN.test(path)) return [];
   const stems = [];
   for (const match of rawFiles[path].matchAll(/from\s+(['"])([^'"]+)\1/g)) {
     const resolved = resolveLayoutImport(path, match[2], rawFiles, {});
@@ -2046,6 +3060,18 @@ function findSharedQueryClient(rawFiles) {
 }
 
 // Globales attendues par le code React Native, définies avant tout autre module du projet.
+/**
+ * AppRegistry (react-native-web) donne à la racine une hauteur pleine page et une disposition flex.
+ * Sans AppRegistry, le rendu direct par createRoot laisse les vues flex:1 se réduire à leur contenu
+ * (barre d'onglets rognée). Ce style reproduit ce comportement pour les projets Expo.
+ */
+const EXPO_ROOT_STYLE_CODE = `(function () {
+  var style = document.createElement('style');
+  style.textContent = 'html,body,#root{height:100%;margin:0}#root{display:flex;flex-direction:column;overflow:hidden}';
+  document.head.appendChild(style);
+})();
+`;
+
 const GLOBALS_SHIM = `globalThis.__DEV__ = false;
 if (typeof window !== 'undefined') window.__DEV__ = false;
 globalThis.global = globalThis;
@@ -2105,9 +3131,13 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   );
   const isExpo = Boolean(detected.expo || detected['react-native'] || usesReactNative);
   const isNext = Boolean(detected.next);
-  const usedVirtual = VIRTUAL_MODULES.filter((virtualModule) => usesModule(rawFiles, virtualModule.pattern));
   const isExpoRouter =
     Boolean(detected['expo-router']) || Object.keys(rawFiles).some((path) => /^app\/(.*\/)?_layout\.[jt]sx?$/.test(path));
+  // Le shell de navigation d'Expo Router dépend du mock expo-router : il est fourni dès que le projet l'utilise.
+  const usedVirtual = VIRTUAL_MODULES.filter(
+    (virtualModule) =>
+      (isExpoRouter && virtualModule.pattern === 'expo-router') || usesModule(rawFiles, virtualModule.pattern),
+  );
   const hasTailwind = Boolean(detected.tailwindcss);
   const hasTs = Object.keys(rawFiles).some((path) => /\.tsx?$/.test(path));
 
@@ -2128,7 +3158,9 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   const skipped = [];
   for (const [name, version] of Object.entries(declared)) {
     if (SKIPPED_DEPENDENCIES.has(name) || SKIPPED_DEPENDENCY_PATTERN.test(name)) {
-      if (!SILENT_SKIPPED_DEPENDENCIES.has(name) && !/^@types\//.test(name)) skipped.push(name);
+      // Paquets remplacés par un mock dédié (expo-router, polices Google…) : aucun avertissement ici.
+      const mocked = isDedicatedPackage(name, VIRTUAL_MODULES.map((virtualModule) => virtualModule.pattern));
+      if (!mocked && !SILENT_SKIPPED_DEPENDENCIES.has(name) && !/^@types\//.test(name)) skipped.push(name);
       continue;
     }
     if (typeof version !== 'string' || UNSUPPORTED_VERSION_PATTERN.test(version)) continue;
@@ -2159,6 +3191,9 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   if (skipped.length > 0) {
     warnings.push(`Dépendances non compatibles avec le web ignorées : ${skipped.join(', ')}.`);
   }
+  if (Object.keys(declared).some((name) => name.startsWith('@expo-google-fonts/'))) {
+    warnings.push("Polices Google (@expo-google-fonts) : remplacées par la police système dans l'aperçu.");
+  }
 
   const entryPath =
     (isExpoRouter && routeOverride && rawFiles[routeOverride] !== undefined ? routeOverride : undefined) ??
@@ -2172,11 +3207,8 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
       "Expo Router détecté sans point d'entrée web : ajoutez app/index.tsx ou un App.tsx à la racine de l'application.",
     );
   }
-  if (isExpoRouter && entryPath.startsWith('app/')) {
-    warnings.push(
-      `Expo Router : aperçu de ${entryPath} avec un mock léger d'expo-router (navigation simulée, routes non chargées).`,
-    );
-  }
+  const routerTable = isExpoRouter ? buildRouterTable(rawFiles, entryPath) : null;
+  const useRouterShell = Boolean(routerTable && routerTable.routes.length > 0);
 
   if (!entryPath && !mainPath) {
     throw new ImportError(
@@ -2194,7 +3226,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   const assetModuleOf = {};
   const missingAssets = new Set();
   Object.keys(rawFiles)
-    .filter((path) => IMAGE_FILE_PATTERN.test(path))
+    .filter((path) => BINARY_ASSET_PATTERN.test(path))
     .sort()
     .forEach((path, index) => {
       assetModuleOf[path] = `__asset_${index}.js`;
@@ -2203,7 +3235,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   sandpackFiles['/__asset_placeholder.js'] = { code: `export default ${JSON.stringify(PLACEHOLDER_GIF)};\n` };
   sandpackFiles['/__asset_placeholder_svg.js'] = { code: SVG_PLACEHOLDER_MODULE };
   for (const [path, code] of Object.entries(rawFiles)) {
-    if (path === 'package.json' || IMAGE_FILE_PATTERN.test(path)) continue;
+    if (path === 'package.json' || BINARY_ASSET_PATTERN.test(path)) continue;
     sandpackFiles[`/${path}`] = {
       code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules, assetModuleOf, missingAssets), envVars),
     };
@@ -2267,13 +3299,20 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
         `{ Component: PreviewProvider${index}, props: ${provider.queryClient ? '{ client: PREVIEW_QUERY_CLIENT }' : 'null'} }`,
       )
       .join(',\n  ');
+    const screenSetup = useRouterShell
+      ? buildRouterSetup(routerTable)
+      : {
+          imports: `import * as AppModule from './${stripExtension(entryPath)}';`,
+          body: 'const App = AppModule.default ?? AppModule.App;',
+          element: '<App />',
+        };
     sandpackFiles[entry] = {
       code: `${bootImports}${cssImport}import React from 'react';
 import { createRoot } from 'react-dom/client';
-import * as AppModule from './${stripExtension(entryPath)}';
+${screenSetup.imports}
 ${providerImports}
 
-const App = AppModule.default ?? AppModule.App;
+${screenSetup.body}
 ${queryClientDecl}
 const PREVIEW_PROVIDERS = [
   ${providerList}
@@ -2285,10 +3324,10 @@ function withProviders(node) {
   return PREVIEW_PROVIDERS.reduceRight((child, entry) => React.createElement(entry.Component, entry.props, child), node);
 }
 
-createRoot(document.getElementById('root')).render(
+${isExpo ? EXPO_ROOT_STYLE_CODE : ''}createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <PreviewErrorBoundary>
-      {withProviders(<App />)}
+      {withProviders(${screenSetup.element})}
     </PreviewErrorBoundary>
   </React.StrictMode>
 );
@@ -2353,11 +3392,28 @@ function DeviceFrame({ device, children }) {
         <div className="absolute left-1/2 top-5 z-10 h-7 w-28 -translate-x-1/2 rounded-full bg-black" aria-hidden="true" />
       )}
       <div
-        className={`relative min-h-0 flex-1 overflow-hidden bg-white ${
+        className={`relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white ${
           isTablet ? 'rounded-[20px]' : 'rounded-[40px]'
         }`}
       >
-        {children}
+        <div
+          className="flex shrink-0 items-start justify-between px-7 pt-[13px] font-semibold text-black"
+          style={{ height: isTablet ? 24 : 47, fontSize: 15, lineHeight: '20px' }}
+          aria-hidden="true"
+        >
+          <span>9:41</span>
+          <span className="flex items-center" style={{ height: 20 }}>
+            <span className="inline-block h-[10px] w-[16px] rounded-[2px] border border-black/70 p-[1.5px]">
+              <span className="block h-full w-full rounded-[1px] bg-black" />
+            </span>
+          </span>
+        </div>
+        <div className="relative min-h-0 flex-1 overflow-hidden">{children}</div>
+        {!isTablet && (
+          <div className="flex shrink-0 items-end justify-center bg-white" style={{ height: 34 }} aria-hidden="true">
+            <div className="mb-[8px] h-[5px] w-[134px] rounded-full bg-black" />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2620,7 +3676,14 @@ function StudioApp() {
   const [previewRevision, setPreviewRevision] = useState(0);
   const [device, setDevice] = useState('mobile');
   const [view, setView] = useState('preview');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // Barre latérale ouverte par défaut seulement sur écran large, pour ne pas écraser l'aperçu.
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try {
+      return window.innerWidth >= 1024;
+    } catch {
+      return true;
+    }
+  });
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [repoUrl, setRepoUrl] = useState('');
   const [busy, setBusy] = useState(false);
@@ -2682,8 +3745,8 @@ function StudioApp() {
       // Même logique que pour GitHub : dossier applicatif, puis priorité et limite.
       const appRoot = await resolveAppRoot(allPaths, readText);
       const scoped = scopePaths(allPaths, appRoot);
-      const textScoped = scoped.filter((path) => !IMAGE_FILE_PATTERN.test(path));
-      const imageKeys = scoped.filter((path) => IMAGE_FILE_PATTERN.test(path));
+      const textScoped = scoped.filter((path) => !BINARY_ASSET_PATTERN.test(path));
+      const imageKeys = scoped.filter((path) => BINARY_ASSET_PATTERN.test(path));
       const selected = prioritize(textScoped, MAX_FILES);
       const warnings = [];
       if (appRoot) warnings.push(`Sous-dossier applicatif détecté : ${appRoot}`);
@@ -2713,7 +3776,7 @@ function StudioApp() {
       for (const relPath of imageKeys) {
         if (zipAssetCount >= MAX_ASSETS) break;
         const bytes = await byPath[`${appRoot}${relPath}`].async('uint8array');
-        if (bytes.byteLength > MAX_IMAGE_BYTES || bytes.byteLength > zipAssetBudget) continue;
+        if (bytes.byteLength > maxBinaryBytes(relPath) || bytes.byteLength > zipAssetBudget) continue;
         zipAssetBudget -= bytes.byteLength;
         zipAssetCount += 1;
         files[relPath] = `data:${imageMime(relPath)};base64,${bytesToBase64(bytes)}`;
