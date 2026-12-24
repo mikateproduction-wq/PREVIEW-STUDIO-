@@ -46,7 +46,7 @@ const IGNORED_SEGMENTS = new Set([
   'backend', 'server', 'android', 'ios', 'supabase',
 ]);
 
-const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|tailwind\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
+const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
 
 const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt)$/i;
 // Assets binaires du projet : images et polices, transmises en Data URL.
@@ -100,8 +100,8 @@ const SKIPPED_DEPENDENCIES = new Set([
 ]);
 
 // Outils de build et cœur React : ignorés sans avertissement (ils ne sont pas des fonctionnalités perdues).
-const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'react-native', 'expo', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
-const SKIPPED_DEPENDENCY_PATTERN = /^(@types\/|@vitejs\/|@expo\/|@expo-google-fonts\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-[a-z0-9-]+$)/;
+const SILENT_SKIPPED_DEPENDENCIES = new Set(['react', 'react-dom', 'react-native-web', 'react-native', 'react-native-screens', 'expo', 'next', 'vite', 'typescript', 'tailwindcss', 'postcss', 'autoprefixer']);
+const SKIPPED_DEPENDENCY_PATTERN = /^(@react-navigation\/|@types\/|@vitejs\/|@expo\/|@expo-google-fonts\/|@react-native-|@tensorflow\/|@tensorflow-models\/|@revenuecat\/|expo(-|$)|react-native-[a-z0-9-]+$)/;
 
 const UNSUPPORTED_VERSION_PATTERN = /^(file:|link:|workspace:|git|github:|https?:)/;
 
@@ -815,11 +815,21 @@ function FramedScreen(props) {
   );
 }
 
+function routeTitle(route, params) {
+  var segment = lastSegment(route);
+  if (!(segment.charAt(0) === '[' && segment.charAt(segment.length - 1) === ']')) return segment;
+  var name = segment.slice(1, -1).replace('...', '');
+  if (params && params[name] !== undefined) return String(params[name]);
+  var parts = route.key.split('/');
+  return parts.length > 1 ? parts[parts.length - 2] : '';
+}
+
 function StackScreen(props) {
+  var loc = useLocation();
   var options = screenConfigFor(props.config, props.route, props.dir);
   var configured = props.config && props.config.headerShown !== undefined ? props.config.headerShown : true;
   var shown = options.headerShown !== undefined ? options.headerShown : configured;
-  var title = typeof options.title === 'string' ? options.title : lastSegment(props.route);
+  var title = typeof options.title === 'string' ? options.title : routeTitle(props.route, loc.params);
   return React.createElement(FramedScreen, { header: shown && props.route ? title : null }, props.children);
 }
 
@@ -989,11 +999,39 @@ function NotFoundView(path, initial) {
   );
 }
 
+class RouteErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+    this.retry = this.retry.bind(this);
+  }
+  static getDerivedStateFromError(error) {
+    return { error: error };
+  }
+  componentDidCatch(error) {
+    if (typeof console !== 'undefined') console.error('[expo-router] écran ' + this.props.name + ' : ' + (error && error.message ? error.message : error));
+  }
+  retry() {
+    this.setState({ error: null });
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    var message = this.state.error && this.state.error.message ? this.state.error.message : String(this.state.error);
+    return React.createElement(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, height: '100%', padding: 24, color: '#000000', fontFamily: 'system-ui, sans-serif', textAlign: 'center' } },
+      React.createElement('p', { style: { margin: 0, fontWeight: 600, fontSize: 15 } }, "Erreur dans l'écran " + this.props.name),
+      React.createElement('p', { style: { margin: 0, fontSize: 13, color: '#8e8e93', wordBreak: 'break-word' } }, message),
+      React.createElement('button', { type: 'button', onClick: this.retry, style: { padding: '8px 14px', borderRadius: 8, border: '1px solid rgba(0,0,0,0.15)', background: '#ffffff', color: '#007aff', fontSize: 14, cursor: 'pointer' } }, 'Réessayer'),
+    );
+  }
+}
+
 function renderRoute(route) {
   var screen = route.component
     ? React.createElement(route.component)
     : React.createElement('div', { style: { padding: 16, color: '#000000' } }, 'Aucun export par défaut : ' + route.key);
-  var outlet = screen;
+  var outlet = React.createElement(RouteErrorBoundary, { name: route.key, key: route.key }, screen);
   for (var i = route.layoutDirs.length - 1; i >= 0; i--) {
     var dir = route.layoutDirs[i];
     var layout = table.layouts[dir];
@@ -1936,8 +1974,457 @@ export const AbstractChart = ChartPlaceholder;
 export default ChartPlaceholder;
 `;
 
+/** Mock React Navigation (@react-navigation/*) : navigateurs Stack, Tabs et Drawer simplifiés, sans expo-router. */
+const REACT_NAVIGATION_MOCK = `import React from 'react';
+
+var NavContext = React.createContext(null);
+var RouteContext = React.createContext(null);
+var FocusContext = React.createContext(true);
+var ContainerRefContext = React.createContext(null);
+var keyCounter = 0;
+
+var DefaultTheme = {
+  dark: false,
+  colors: { primary: '#007aff', background: '#ffffff', card: '#ffffff', text: '#000000', border: '#c6c6c8', notification: '#ff3b30' },
+  fonts: {},
+};
+var DarkTheme = {
+  dark: true,
+  colors: { primary: '#0a84ff', background: '#000000', card: '#1c1c1e', text: '#ffffff', border: '#38383a', notification: '#ff453a' },
+  fonts: {},
+};
+
+function warnNav(message) {
+  if (typeof console !== 'undefined') console.warn('[react-navigation] ' + message);
+}
+
+function makeRoute(name, params) {
+  keyCounter += 1;
+  return { key: name + '-' + keyCounter, name: name, params: params };
+}
+
+function readOptions(value, route, navigation) {
+  if (typeof value === 'function') {
+    try {
+      return value({ route: route, navigation: navigation, theme: DefaultTheme }) || {};
+    } catch (error) {
+      warnNav('options invalides pour ' + (route ? route.name : '?') + ' : ' + (error && error.message ? error.message : error));
+      return {};
+    }
+  }
+  return value || {};
+}
+
+function collectScreens(children, out) {
+  React.Children.forEach(children, function (child) {
+    if (!child || typeof child !== 'object' || !child.props) return;
+    if (child.type === React.Fragment || (child.type && child.type.__rnGroup)) {
+      collectScreens(child.props.children, out);
+      return;
+    }
+    if (child.props.name === undefined) return;
+    out.push({
+      name: child.props.name,
+      component: child.props.component || child.props.getComponent ? (child.props.component || child.props.getComponent()) : null,
+      render: typeof child.props.children === 'function' ? child.props.children : null,
+      options: child.props.options,
+      initialParams: child.props.initialParams,
+    });
+  });
+  return out;
+}
+
+function NavigationContainer(props, ref) {
+  return React.createElement(ContainerRefContext.Provider, { value: ref || null }, props.children);
+}
+var NavigationContainerForward = React.forwardRef(NavigationContainer);
+NavigationContainerForward.displayName = 'NavigationContainer';
+
+export { NavigationContainerForward as NavigationContainer };
+
+export function createNavigationContainerRef() {
+  return {
+    current: null,
+    isReady: function () { return Boolean(this.current); },
+    navigate: function () { if (this.current) this.current.navigate.apply(null, arguments); },
+    goBack: function () { if (this.current) this.current.goBack(); },
+    getRootState: function () { return this.current ? this.current.getState() : undefined; },
+    addListener: function () { return function () {}; },
+    removeListener: function () {},
+  };
+}
+
+class PaneErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+    this.retry = this.retry.bind(this);
+  }
+  static getDerivedStateFromError(error) {
+    return { error: error };
+  }
+  componentDidCatch(error) {
+    warnNav('erreur de rendu dans ' + this.props.name + ' : ' + (error && error.message ? error.message : error));
+  }
+  retry() {
+    this.setState({ error: null });
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    var message = this.state.error && this.state.error.message ? this.state.error.message : String(this.state.error);
+    return React.createElement(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, height: '100%', padding: 24, color: DefaultTheme.colors.text, fontFamily: 'system-ui, sans-serif', textAlign: 'center' } },
+      React.createElement('p', { style: { margin: 0, fontWeight: 600, fontSize: 15 } }, "Erreur dans l'écran " + this.props.name),
+      React.createElement('p', { style: { margin: 0, fontSize: 13, color: '#8e8e93', wordBreak: 'break-word' } }, message),
+      React.createElement('button', { type: 'button', onClick: this.retry, style: { padding: '8px 14px', borderRadius: 8, border: '1px solid ' + DefaultTheme.colors.border, background: DefaultTheme.colors.card, color: DefaultTheme.colors.primary, fontSize: 14, cursor: 'pointer' } }, 'Réessayer'),
+    );
+  }
+}
+
+function createNavigatorKind(kind) {
+  function Screen() { return null; }
+  function Group() { return null; }
+  Group.__rnGroup = true;
+
+  function Navigator(props) {
+    var parent = React.useContext(NavContext);
+    var containerRef = React.useContext(ContainerRefContext);
+    var forceUpdate = React.useReducer(function (n) { return n + 1; }, 0)[1];
+
+    var screens = collectScreens(props.children, []);
+    var byName = {};
+    screens.forEach(function (screen) { byName[screen.name] = screen; });
+
+    var store = React.useRef(null);
+    if (store.current === null) {
+      var first = props.initialRouteName && byName[props.initialRouteName] ? props.initialRouteName : (screens[0] ? screens[0].name : null);
+      var routes = [];
+      if (first !== null) {
+        if (kind === 'stack') {
+          routes = [makeRoute(first, byName[first].initialParams)];
+        } else {
+          routes = screens.map(function (screen) { return makeRoute(screen.name, screen.initialParams); });
+        }
+      }
+      var startIndex = 0;
+      for (var r = 0; r < routes.length; r += 1) if (routes[r].name === first) startIndex = r;
+      store.current = { state: { index: startIndex, routes: routes }, options: {}, byName: byName, parent: parent, screenOptions: props.screenOptions };
+    }
+    var s = store.current;
+    s.byName = byName;
+    s.parent = parent;
+    s.screenOptions = props.screenOptions;
+
+    function commit(next) {
+      s.state = next;
+      forceUpdate();
+    }
+
+    function openScreen(name, params, mode) {
+      var target = s.byName[name];
+      if (!target) {
+        if (s.parent) return s.parent.navigate(name, params);
+        warnNav('écran inconnu : ' + name);
+        return undefined;
+      }
+      var current = s.state;
+      if (kind === 'stack') {
+        var list = current.routes.slice();
+        if (mode === 'replace') {
+          list[list.length - 1] = makeRoute(name, params !== undefined ? params : target.initialParams);
+        } else if (mode === 'push') {
+          list.push(makeRoute(name, params !== undefined ? params : target.initialParams));
+        } else {
+          var found = -1;
+          for (var i = list.length - 1; i >= 0; i -= 1) {
+            if (list[i].name === name) { found = i; break; }
+          }
+          if (found >= 0) {
+            var merged = params !== undefined ? Object.assign({}, list[found].params, params) : list[found].params;
+            list = list.slice(0, found + 1);
+            list[found] = Object.assign({}, list[found], { params: merged });
+          } else {
+            list.push(makeRoute(name, params !== undefined ? params : target.initialParams));
+          }
+        }
+        commit({ index: list.length - 1, routes: list });
+        return undefined;
+      }
+      var tabIndex = -1;
+      for (var t = 0; t < current.routes.length; t += 1) {
+        if (current.routes[t].name === name) { tabIndex = t; break; }
+      }
+      var tabRoutes = current.routes.slice();
+      if (tabIndex < 0) {
+        tabRoutes.push(makeRoute(name, params !== undefined ? params : target.initialParams));
+        tabIndex = tabRoutes.length - 1;
+      } else if (params !== undefined) {
+        tabRoutes[tabIndex] = Object.assign({}, tabRoutes[tabIndex], { params: Object.assign({}, tabRoutes[tabIndex].params, params) });
+      }
+      commit({ index: tabIndex, routes: tabRoutes });
+      return undefined;
+    }
+
+    function goBack() {
+      var current = s.state;
+      if (kind === 'stack' && current.routes.length > 1) {
+        var list = current.routes.slice(0, -1);
+        commit({ index: list.length - 1, routes: list });
+        return true;
+      }
+      if (kind !== 'stack' && current.index !== 0) {
+        commit({ index: 0, routes: current.routes });
+        return true;
+      }
+      if (s.parent) return s.parent.goBack();
+      return false;
+    }
+
+    function canGoBack() {
+      var current = s.state;
+      if (kind === 'stack' && current.routes.length > 1) return true;
+      if (kind !== 'stack' && current.index !== 0) return true;
+      return Boolean(s.parent && s.parent.canGoBack());
+    }
+
+    function setRouteParams(params) {
+      var current = s.state;
+      var list = current.routes.slice();
+      var at = current.index;
+      list[at] = Object.assign({}, list[at], { params: Object.assign({}, list[at].params, params || {}) });
+      commit({ index: current.index, routes: list });
+    }
+
+    function dispatch(action) {
+      var type = action && action.type;
+      var payload = (action && action.payload) || {};
+      if (type === 'NAVIGATE' || type === 'JUMP_TO') return openScreen(payload.name, payload.params, 'navigate');
+      if (type === 'PUSH') return openScreen(payload.name, payload.params, 'push');
+      if (type === 'REPLACE') return openScreen(payload.name, payload.params, 'replace');
+      if (type === 'GO_BACK') return goBack();
+      if (type === 'POP') {
+        for (var n = 0; n < (payload.count || 1); n += 1) goBack();
+        return undefined;
+      }
+      if (type === 'POP_TO_TOP' && kind === 'stack') {
+        var base = s.state.routes[0];
+        commit({ index: 0, routes: [base] });
+        return undefined;
+      }
+      if (type === 'SET_PARAMS') return setRouteParams(payload.params);
+      if (type === 'RESET' && payload.routes) {
+        var reset = payload.routes.map(function (route) { return makeRoute(route.name, route.params); });
+        commit({ index: reset.length - 1, routes: reset });
+        return undefined;
+      }
+      warnNav('action non prise en charge : ' + type);
+      return undefined;
+    }
+
+    var navigation = {
+      navigate: function (name, params) {
+        if (name && typeof name === 'object') return openScreen(name.name, name.params, 'navigate');
+        return openScreen(name, params, 'navigate');
+      },
+      push: function (name, params) { return openScreen(name, params, 'push'); },
+      replace: function (name, params) { return openScreen(name, params, 'replace'); },
+      jumpTo: function (name, params) { return openScreen(name, params, 'navigate'); },
+      goBack: goBack,
+      pop: function (count) { return dispatch({ type: 'POP', payload: { count: count || 1 } }); },
+      popToTop: function () { return dispatch({ type: 'POP_TO_TOP' }); },
+      canGoBack: canGoBack,
+      setParams: setRouteParams,
+      setOptions: function (options) {
+        var current = s.state.routes[s.state.index];
+        s.options[current.key] = Object.assign({}, s.options[current.key] || {}, options || {});
+        forceUpdate();
+      },
+      dispatch: dispatch,
+      getState: function () { return s.state; },
+      getParent: function () { return s.parent; },
+      isFocused: function () { return true; },
+      addListener: function () { return function () {}; },
+      removeListener: function () {},
+      openDrawer: function () {},
+      closeDrawer: function () {},
+      toggleDrawer: function () {},
+    };
+
+    if (!parent && containerRef) containerRef.current = navigation;
+
+    var current = s.state;
+    if (current.routes.length === 0) return null;
+    var route = current.routes[current.index];
+    var screen = s.byName[route.name];
+    var defaults = readOptions(s.screenOptions, route, navigation);
+    var own = readOptions(screen ? screen.options : null, route, navigation);
+    var options = Object.assign({}, defaults, own, s.options[route.key] || {});
+
+
+    var headerShown = options.headerShown !== false;
+    var title = typeof options.title === 'string' ? options.title : route.name;
+    var headerNodes = [];
+    if (headerShown) {
+      var backButton = kind === 'stack' && canGoBack()
+        ? React.createElement('button', {
+            key: 'back',
+            type: 'button',
+            'aria-label': 'Retour',
+            onClick: function () { goBack(); },
+            style: { border: 0, background: 'transparent', color: DefaultTheme.colors.primary, fontSize: 17, cursor: 'pointer', padding: '0 8px 0 0' },
+          }, '‹ Retour')
+        : null;
+      headerNodes.push(React.createElement('div', {
+        key: 'header',
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 44, padding: '0 12px', borderBottom: '1px solid ' + DefaultTheme.colors.border, background: DefaultTheme.colors.card, color: DefaultTheme.colors.text, fontWeight: 600, fontSize: 17, flexShrink: 0 },
+      }, [
+        React.createElement('div', { key: 'left', style: { minWidth: 72, textAlign: 'left' } }, backButton),
+        React.createElement('div', { key: 'title', style: { flex: 1, textAlign: 'center', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
+        React.createElement('div', { key: 'right', style: { minWidth: 72 } }),
+      ]));
+    }
+
+    if (kind !== 'stack') {
+      if (!s.visited) s.visited = {};
+      s.visited[route.key] = true;
+    }
+    var panes = current.routes
+      .filter(function (r) { return kind === 'stack' ? r.key === route.key : Boolean(s.visited[r.key]); })
+      .map(function (r) {
+        var active = r.key === route.key;
+        var rScreen = s.byName[r.name];
+        var pane = null;
+        if (!rScreen) pane = React.createElement('div', { style: { padding: 16 } }, 'Écran introuvable : ' + r.name);
+        else if (rScreen.component) pane = React.createElement(rScreen.component, { navigation: navigation, route: r });
+        else if (rScreen.render) pane = rScreen.render({ navigation: navigation, route: r });
+        return React.createElement(RouteContext.Provider, { key: r.key, value: r },
+          React.createElement(NavContext.Provider, { value: navigation },
+            React.createElement(FocusContext.Provider, { value: active },
+              React.createElement('div', { style: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, display: active ? 'flex' : 'none', flexDirection: 'column', overflow: 'hidden' } },
+                React.createElement(PaneErrorBoundary, { name: r.name }, pane)))));
+      });
+
+    var children = [];
+    children.push(headerNodes[0] || null);
+    children.push(React.createElement('div', { key: 'content', style: { position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' } }, panes));
+
+    if (kind !== 'stack') {
+      var tint = (s.screenOptions && s.screenOptions.tabBarActiveTintColor) || DefaultTheme.colors.primary;
+      var inactive = (s.screenOptions && s.screenOptions.tabBarInactiveTintColor) || '#8e8e93';
+      var items = current.routes.map(function (tabRoute, index) {
+        var tabScreen = s.byName[tabRoute.name];
+        var tabOptions = Object.assign({}, readOptions(s.screenOptions, tabRoute, navigation), readOptions(tabScreen ? tabScreen.options : null, tabRoute, navigation), s.options[tabRoute.key] || {});
+        var focused = index === current.index;
+        var color = focused ? tint : inactive;
+        var label = typeof tabOptions.tabBarLabel === 'string' ? tabOptions.tabBarLabel : (typeof tabOptions.title === 'string' ? tabOptions.title : tabRoute.name);
+        var icon = typeof tabOptions.tabBarIcon === 'function' ? tabOptions.tabBarIcon({ focused: focused, color: color, size: 24 }) : null;
+        return React.createElement('button', {
+          key: tabRoute.key,
+          type: 'button',
+          role: 'tab',
+          'aria-selected': focused ? 'true' : 'false',
+          onClick: function () { openScreen(tabRoute.name, undefined, 'navigate'); },
+          style: { flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2, border: 0, background: 'transparent', color: color, fontSize: 11, padding: '6px 0', cursor: 'pointer' },
+        }, [icon ? React.createElement('span', { key: 'i' }, icon) : null, React.createElement('span', { key: 'l' }, label)]);
+      });
+      children.push(React.createElement('nav', {
+        key: 'tabbar',
+        role: 'tablist',
+        style: { display: 'flex', flexShrink: 0, borderTop: '1px solid ' + DefaultTheme.colors.border, background: DefaultTheme.colors.card },
+      }, items));
+    }
+
+    return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } }, children.filter(Boolean));
+  }
+  Navigator.displayName = kind + 'Navigator';
+  return { Navigator: Navigator, Screen: Screen, Group: Group };
+}
+
+export function createNativeStackNavigator() { return createNavigatorKind('stack'); }
+export function createStackNavigator() { return createNavigatorKind('stack'); }
+export function createBottomTabNavigator() { return createNavigatorKind('tabs'); }
+export function createMaterialTopTabNavigator() { return createNavigatorKind('tabs'); }
+export function createDrawerNavigator() { return createNavigatorKind('tabs'); }
+
+var NOOP_NAVIGATION = {
+  navigate: function () {}, push: function () {}, replace: function () {}, goBack: function () {},
+  canGoBack: function () { return false; }, setParams: function () {}, setOptions: function () {},
+  dispatch: function () {}, getState: function () { return { index: 0, routes: [] }; }, getParent: function () { return undefined; },
+  isFocused: function () { return true; }, addListener: function () { return function () {}; }, removeListener: function () {},
+};
+
+export function useNavigation() {
+  var navigation = React.useContext(NavContext);
+  if (!navigation) {
+    warnNav('useNavigation doit être appelé dans un écran.');
+    return NOOP_NAVIGATION;
+  }
+  return navigation;
+}
+
+export function useRoute() {
+  var route = React.useContext(RouteContext);
+  return route || { key: '', name: '', params: {} };
+}
+
+export function useIsFocused() {
+  return React.useContext(FocusContext);
+}
+
+export function useFocusEffect(effect) {
+  var focused = React.useContext(FocusContext);
+  var latest = React.useRef(effect);
+  latest.current = effect;
+  React.useEffect(function () {
+    if (!focused) return undefined;
+    var cleanup = latest.current();
+    return typeof cleanup === 'function' ? cleanup : undefined;
+  }, [focused]);
+}
+
+export function useNavigationState(selector) {
+  var navigation = useNavigation();
+  return selector(navigation.getState());
+}
+
+export function useTheme() {
+  return DefaultTheme;
+}
+
+export function useLinkTo() {
+  return function () { warnNav("useLinkTo n'est pas simulé dans l'aperçu."); };
+}
+
+export function ThemeProvider(props) {
+  return props.children;
+}
+
+export function getFocusedRouteNameFromRoute(route) {
+  return route && route.state && route.state.routes ? route.state.routes[route.state.index].name : undefined;
+}
+
+export var CommonActions = {
+  navigate: function (name, params) { return { type: 'NAVIGATE', payload: { name: name, params: params } }; },
+  goBack: function () { return { type: 'GO_BACK' }; },
+  reset: function (state) { return { type: 'RESET', payload: state }; },
+  setParams: function (params) { return { type: 'SET_PARAMS', payload: { params: params } }; },
+};
+
+export var StackActions = {
+  push: function (name, params) { return { type: 'PUSH', payload: { name: name, params: params } }; },
+  replace: function (name, params) { return { type: 'REPLACE', payload: { name: name, params: params } }; },
+  pop: function (count) { return { type: 'POP', payload: { count: count || 1 } }; },
+  popToTop: function () { return { type: 'POP_TO_TOP' }; },
+};
+
+export { DefaultTheme, DarkTheme };
+export default {};
+`;
+
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
+  { pattern: '@react-navigation', file: '__react_navigation.js', build: () => REACT_NAVIGATION_MOCK },
   { pattern: '@expo-google-fonts', file: '__google_fonts.js', build: (names) => buildGoogleFontsModule(names) },
   { pattern: 'react-native-chart-kit', file: '__chart_kit.js', build: () => CHART_KIT_MOCK },
   { pattern: 'react-native-safe-area-context', file: '__safe_area.js', build: () => SAFE_AREA_MOCK },
@@ -2194,7 +2681,13 @@ function buildRouterTable(rawFiles, entryPath) {
   }
 
   const routeFor = (path) => routes.find((route) => route.file === path);
-  const initialRoute = routeFor(entryPath) ?? routeFor(findRouterEntry(rawFiles)) ?? routes[0];
+  // Une route dynamique n'a pas de valeur de paramètre au démarrage : on privilégie une route statique.
+  const isStaticRoute = (route) => route.pattern.every((segment) => segment.t === 'st');
+  const requestedRoute = routeFor(entryPath) ?? routeFor(findRouterEntry(rawFiles));
+  const initialRoute =
+    requestedRoute && isStaticRoute(requestedRoute)
+      ? requestedRoute
+      : (routes.find(isStaticRoute) ?? requestedRoute ?? routes[0]);
 
   return {
     routes,
@@ -3099,6 +3592,46 @@ globalThis.__previewContextDefault = function () {
 };
 `;
 
+const TAILWIND_DIRECTIVE_PATTERN = /@tailwind\s|@apply\s|@import\s+["']tailwindcss/;
+const TAILWIND_CONFIG_FILES = ['tailwind.config.js', 'tailwind.config.cjs', 'tailwind.config.mjs', 'tailwind.config.ts'];
+
+/**
+ * Lit tailwind.config.* uniquement s'il est purement déclaratif (objet littéral, JavaScript valide).
+ * Plugins, require() et syntaxe TypeScript sont signalés et ignorés : le CDN ne peut pas les exécuter.
+ */
+function readTailwindConfig(rawFiles) {
+  const path = TAILWIND_CONFIG_FILES.find((candidate) => rawFiles[candidate] !== undefined);
+  if (!path) return null;
+  const text = rawFiles[path].replace(/^\uFEFF/, '');
+  const exported = /(?:module\.exports\s*=|export\s+default)\s*/.exec(text);
+  if (!exported) return { path, text: null, reason: 'export introuvable' };
+  const body = text.slice(exported.index + exported[0].length).trim().replace(/;\s*$/, '');
+  if (/\b(require|import)\b/.test(text)) return { path, text: null, reason: 'plugins ou imports' };
+  if (/^\s*(const|let|var|function|class)\s/m.test(text)) return { path, text: null, reason: 'variables locales' };
+  try {
+    new Function('return (' + body + ');');
+  } catch {
+    return { path, text: null, reason: 'syntaxe non JavaScript' };
+  }
+  return { path, text: body, reason: null };
+}
+
+function buildTailwindModule(css, configText) {
+  const lines = [
+    '(function () {',
+    '  var style = document.createElement("style");',
+    '  style.setAttribute("type", "text/tailwindcss");',
+    '  style.textContent = ' + JSON.stringify(css) + ';',
+    '  document.head.appendChild(style);',
+  ];
+  if (configText) {
+    lines.push('  window.tailwind = window.tailwind || {};');
+    lines.push('  try { window.tailwind.config = (' + configText + '); } catch (error) { console.warn("[tailwind] config ignorée : " + error.message); }');
+  }
+  lines.push('})();');
+  return lines.join('\n') + '\n';
+}
+
 function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeOverride = null) {
   // Tests unitaires et configuration ESLint jamais envoyés à l'aperçu, même si l'appelant ne les a pas filtrés.
   const rawFiles = Object.fromEntries(Object.entries(inputFiles).filter(([path]) => !TEST_FILE_PATTERN.test(path)));
@@ -3235,7 +3768,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   sandpackFiles['/__asset_placeholder.js'] = { code: `export default ${JSON.stringify(PLACEHOLDER_GIF)};\n` };
   sandpackFiles['/__asset_placeholder_svg.js'] = { code: SVG_PLACEHOLDER_MODULE };
   for (const [path, code] of Object.entries(rawFiles)) {
-    if (path === 'package.json' || BINARY_ASSET_PATTERN.test(path)) continue;
+    if (path === 'package.json' || BINARY_ASSET_PATTERN.test(path) || TAILWIND_CONFIG_FILES.includes(path)) continue;
     sandpackFiles[`/${path}`] = {
       code: injectEnv(rewriteSource(code, isExpo, path, rawFiles, activeModules, assetModuleOf, missingAssets), envVars),
     };
@@ -3248,6 +3781,25 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   for (const virtualModule of activeModules) {
     const names = collectNamedImports(rawFiles, virtualModule.pattern);
     sandpackFiles[`/${virtualModule.file}`] = { code: withMissingExports(virtualModule.build(names), names) };
+  }
+
+  // Tailwind : les directives ne sont pas valides en CSS brut. Elles sont déplacées dans un <style type="text/tailwindcss">
+  // que le CDN compile ; le tailwind.config déclaratif est repris dans la même passe.
+  const tailwindCssPaths = Object.keys(rawFiles).filter(
+    (path) => /\.css$/i.test(path) && TAILWIND_DIRECTIVE_PATTERN.test(rawFiles[path]),
+  );
+  const tailwindConfig = hasTailwind || tailwindCssPaths.length > 0 ? readTailwindConfig(rawFiles) : null;
+  if (tailwindConfig && tailwindConfig.reason) {
+    warnings.push(`Tailwind : tailwind.config ignoré (${tailwindConfig.reason}). Les thèmes personnalisés ne sont pas appliqués.`);
+  }
+  const tailwindImport = tailwindCssPaths.length > 0 || (tailwindConfig && tailwindConfig.text) ? "import './__tailwind.js';\n" : '';
+  if (tailwindCssPaths.length > 0 || (tailwindConfig && tailwindConfig.text)) {
+    for (const path of tailwindCssPaths) {
+      sandpackFiles[`/${path}`] = { code: '/* Directives Tailwind : compilées par le CDN via __tailwind.js. */\n' };
+    }
+    sandpackFiles['/__tailwind.js'] = {
+      code: buildTailwindModule(tailwindCssPaths.map((path) => rawFiles[path]).join('\n'), tailwindConfig ? tailwindConfig.text : null),
+    };
   }
 
   // Globales React Native : importées en premier (les import ESM sont hissés, une instruction inline arriverait trop tard).
@@ -3268,7 +3820,7 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
     };
   }
 
-  const bootImports = `${globalsImport}${envImport}`;
+  const bootImports = `${globalsImport}${tailwindImport}${envImport}`;
   let entry;
   if (entryPath) {
     entry = `/${indexFile}`;
@@ -3354,7 +3906,7 @@ ${isExpo ? EXPO_ROOT_STYLE_CODE : ''}createRoot(document.getElementById('root'))
     entry,
     sandpackFiles,
     dependencies,
-    externalResources: hasTailwind ? ['https://cdn.tailwindcss.com'] : [],
+    externalResources: hasTailwind || tailwindCssPaths.length > 0 ? ['https://cdn.tailwindcss.com'] : [],
     fileCount: Object.keys(rawFiles).length,
     warnings,
     rawFiles,
