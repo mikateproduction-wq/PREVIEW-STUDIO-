@@ -1,0 +1,16 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * SandpackProvider insère son propre conteneur .sp-wrapper entre <main> et l'espace de travail.
+ * Par défaut il est en display:block sans contrainte de hauteur : il grandit jusqu'à la hauteur
+ * de son contenu (l'explorateur de fichiers) et pousse l'aperçu hors de l'écran.
+ * Le sélecteur descendant passe devant la règle .sp-wrapper injectée par Sandpack.
+ */
+main > .sp-wrapper {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+}
