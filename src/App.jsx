@@ -479,10 +479,20 @@ function goBack() {
 }
 
 export function configurePreviewRouter(config) {
+  var rawLayouts = config.layouts || {};
+  var layouts = {};
+  Object.keys(rawLayouts).forEach(function (dir) {
+    var layout = rawLayouts[dir];
+    layouts[dir] = layout.load
+      ? Object.assign({}, layout, { component: lazyModule(layout.load, dir + '/_layout') })
+      : layout;
+  });
   table = {
     initial: normalizePath(config.initial || '/'),
-    routes: config.routes || [],
-    layouts: config.layouts || {},
+    routes: (config.routes || []).map(function (route) {
+      return route.load ? Object.assign({}, route, { component: lazyModule(route.load, route.key) }) : route;
+    }),
+    layouts: layouts,
     rootStack: config.rootStack || {},
   };
   history = [{ path: table.initial, query: '' }];
@@ -999,6 +1009,38 @@ function NotFoundView(path, initial) {
   );
 }
 
+function LoadingView() {
+  return React.createElement(
+    'div',
+    { style: { display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', padding: 24, color: '#8e8e93', fontFamily: 'system-ui, sans-serif', fontSize: 14 } },
+    'Chargement…',
+  );
+}
+
+function suspended(node) {
+  return React.createElement(React.Suspense, { fallback: React.createElement(LoadingView, null) }, node);
+}
+
+/*
+ * Chaque écran est chargé à la demande : une erreur à l'initialisation du module
+ * reste cantonnée à cet écran au lieu d'empêcher tout l'aperçu de démarrer.
+ */
+function lazyModule(load, name) {
+  return React.lazy(function () {
+    return load().then(function (mod) {
+      var component = mod && (mod.default || (typeof mod === 'function' ? mod : null));
+      if (typeof component !== 'function' && (typeof component !== 'object' || component === null)) {
+        return {
+          default: function () {
+            return React.createElement('div', { style: { padding: 16, color: '#000000' } }, 'Aucun export par défaut : ' + name);
+          },
+        };
+      }
+      return { default: component };
+    });
+  });
+}
+
 class RouteErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -1029,7 +1071,7 @@ class RouteErrorBoundary extends React.Component {
 
 function renderRoute(route) {
   var screen = route.component
-    ? React.createElement(route.component)
+    ? suspended(React.createElement(route.component))
     : React.createElement('div', { style: { padding: 16, color: '#000000' } }, 'Aucun export par défaut : ' + route.key);
   var outlet = React.createElement(RouteErrorBoundary, { name: route.key, key: route.key }, screen);
   for (var i = route.layoutDirs.length - 1; i >= 0; i--) {
@@ -1042,7 +1084,11 @@ function renderRoute(route) {
       React.createElement(
         LayoutContext.Provider,
         { value: { dir: dir, stack: layout.stack } },
-        React.createElement(layout.component),
+        React.createElement(
+          RouteErrorBoundary,
+          { name: dir + '/_layout' },
+          suspended(React.createElement(layout.component)),
+        ),
       ),
     );
   }
@@ -2702,31 +2748,20 @@ function buildRouterTable(rawFiles, entryPath) {
  * et élément rendu. Tous les écrans sont importés au démarrage pour que la navigation soit complète.
  */
 function buildRouterSetup(routerTable) {
-  const moduleIds = new Map();
-  const moduleImports = [];
-  const moduleRef = (file) => {
-    if (!moduleIds.has(file)) {
-      const id = `PreviewModule${moduleIds.size}`;
-      moduleIds.set(file, id);
-      moduleImports.push(`import * as ${id} from ${JSON.stringify(`./${stripExtension(file)}`)};`);
-    }
-    return moduleIds.get(file);
-  };
+  // Chargement différé : chaque écran est un import() évalué au premier rendu de sa route.
+  const loaderFor = (file) => `() => import(${JSON.stringify(`./${stripExtension(file)}`)})`;
 
   const routeLines = routerTable.routes.map(
     (route) =>
-      `    { key: ${JSON.stringify(route.key)}, dir: ${JSON.stringify(route.dir)}, base: ${JSON.stringify(route.base)}, href: ${JSON.stringify(route.href)}, pattern: ${JSON.stringify(route.pattern)}, layoutDirs: ${JSON.stringify(route.layoutDirs)}, component: ${moduleRef(route.file)}.default },`,
+      `    { key: ${JSON.stringify(route.key)}, dir: ${JSON.stringify(route.dir)}, base: ${JSON.stringify(route.base)}, href: ${JSON.stringify(route.href)}, pattern: ${JSON.stringify(route.pattern)}, layoutDirs: ${JSON.stringify(route.layoutDirs)}, load: ${loaderFor(route.file)} },`,
   );
   const layoutLines = Object.entries(routerTable.layouts).map(
     ([dir, layout]) =>
-      `    ${JSON.stringify(dir)}: { stack: ${JSON.stringify(layout.stack)}, component: ${moduleRef(layout.file)}.default },`,
+      `    ${JSON.stringify(dir)}: { stack: ${JSON.stringify(layout.stack)}, load: ${loaderFor(layout.file)} },`,
   );
 
   return {
-    imports: [
-      ...moduleImports,
-      "import { PreviewRouterShell, configurePreviewRouter } from './__expo_router.js';",
-    ].join('\n'),
+    imports: "import { PreviewRouterShell, configurePreviewRouter } from './__expo_router.js';",
     body: `configurePreviewRouter({
   initial: ${JSON.stringify(routerTable.initial)},
   rootStack: ${JSON.stringify(routerTable.rootStack)},
@@ -3616,18 +3651,31 @@ function readTailwindConfig(rawFiles) {
   return { path, text: body, reason: null };
 }
 
+const TAILWIND_CDN_WARNING =
+  "Tailwind : cdn.tailwindcss.com n'a pas pu être chargé (bloqueur de contenu, réseau restreint ou hors ligne). Les classes utilitaires ne sont pas appliquées dans cet aperçu.";
+
 function buildTailwindModule(css, configText) {
-  const lines = [
-    '(function () {',
-    '  var style = document.createElement("style");',
-    '  style.setAttribute("type", "text/tailwindcss");',
-    '  style.textContent = ' + JSON.stringify(css) + ';',
-    '  document.head.appendChild(style);',
-  ];
+  const lines = ['(function () {'];
+  if (css.trim()) {
+    lines.push('  var style = document.createElement("style");');
+    lines.push('  style.setAttribute("type", "text/tailwindcss");');
+    lines.push('  style.textContent = ' + JSON.stringify(css) + ';');
+    lines.push('  document.head.appendChild(style);');
+  }
   if (configText) {
     lines.push('  window.tailwind = window.tailwind || {};');
     lines.push('  try { window.tailwind.config = (' + configText + '); } catch (error) { console.warn("[tailwind] config ignorée : " + error.message); }');
   }
+  // Sonde : si .hidden ne produit pas display:none, le CDN n'a pas répondu et rien n'est stylé.
+  lines.push('  setTimeout(function () {');
+  lines.push('    var probe = document.createElement("div");');
+  lines.push('    probe.className = "hidden";');
+  lines.push('    probe.setAttribute("aria-hidden", "true");');
+  lines.push('    document.body.appendChild(probe);');
+  lines.push('    var applied = window.getComputedStyle(probe).display === "none";');
+  lines.push('    if (probe.parentNode) probe.parentNode.removeChild(probe);');
+  lines.push('    if (!applied) console.warn(' + JSON.stringify(TAILWIND_CDN_WARNING) + ');');
+  lines.push('  }, 2500);');
   lines.push('})();');
   return lines.join('\n') + '\n';
 }
@@ -3792,8 +3840,9 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   if (tailwindConfig && tailwindConfig.reason) {
     warnings.push(`Tailwind : tailwind.config ignoré (${tailwindConfig.reason}). Les thèmes personnalisés ne sont pas appliqués.`);
   }
-  const tailwindImport = tailwindCssPaths.length > 0 || (tailwindConfig && tailwindConfig.text) ? "import './__tailwind.js';\n" : '';
-  if (tailwindCssPaths.length > 0 || (tailwindConfig && tailwindConfig.text)) {
+  const usesTailwind = hasTailwind || tailwindCssPaths.length > 0;
+  const tailwindImport = usesTailwind ? "import './__tailwind.js';\n" : '';
+  if (usesTailwind) {
     for (const path of tailwindCssPaths) {
       sandpackFiles[`/${path}`] = { code: '/* Directives Tailwind : compilées par le CDN via __tailwind.js. */\n' };
     }
@@ -3906,7 +3955,7 @@ ${isExpo ? EXPO_ROOT_STYLE_CODE : ''}createRoot(document.getElementById('root'))
     entry,
     sandpackFiles,
     dependencies,
-    externalResources: hasTailwind || tailwindCssPaths.length > 0 ? ['https://cdn.tailwindcss.com'] : [],
+    externalResources: usesTailwind ? ['https://cdn.tailwindcss.com'] : [],
     fileCount: Object.keys(rawFiles).length,
     warnings,
     rawFiles,
