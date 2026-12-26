@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   SandpackProvider,
@@ -3666,16 +3666,21 @@ function buildTailwindModule(css, configText) {
     lines.push('  window.tailwind = window.tailwind || {};');
     lines.push('  try { window.tailwind.config = (' + configText + '); } catch (error) { console.warn("[tailwind] config ignorée : " + error.message); }');
   }
-  // Sonde : si .hidden ne produit pas display:none, le CDN n'a pas répondu et rien n'est stylé.
-  lines.push('  setTimeout(function () {');
-  lines.push('    var probe = document.createElement("div");');
-  lines.push('    probe.className = "hidden";');
-  lines.push('    probe.setAttribute("aria-hidden", "true");');
-  lines.push('    document.body.appendChild(probe);');
+  // Sonde : le CDN compile les classes de façon asynchrone, l'élément témoin reste donc en place
+  // jusqu'à ce que .hidden s'applique ; l'avertissement n'est émis qu'après 10 s sans résultat.
+  lines.push('  var probe = document.createElement("div");');
+  lines.push('  probe.className = "hidden";');
+  lines.push('  probe.setAttribute("aria-hidden", "true");');
+  lines.push('  document.body.appendChild(probe);');
+  lines.push('  var attempts = 0;');
+  lines.push('  var timer = setInterval(function () {');
+  lines.push('    attempts += 1;');
   lines.push('    var applied = window.getComputedStyle(probe).display === "none";');
+  lines.push('    if (!applied && attempts < 20) return;');
+  lines.push('    clearInterval(timer);');
   lines.push('    if (probe.parentNode) probe.parentNode.removeChild(probe);');
   lines.push('    if (!applied) console.warn(' + JSON.stringify(TAILWIND_CDN_WARNING) + ');');
-  lines.push('  }, 2500);');
+  lines.push('  }, 500);');
   lines.push('})();');
   return lines.join('\n') + '\n';
 }
@@ -3967,7 +3972,37 @@ ${isExpo ? EXPO_ROOT_STYLE_CODE : ''}createRoot(document.getElementById('root'))
  * Sous-composants
  * ========================================================================== */
 
+const FRAME_PADDING = 12;
+const DEVICE_SIZES = {
+  mobile: { width: 390, height: 844 },
+  tablet: { width: 820, height: 1180 },
+};
+
+/** Échelle à appliquer pour que le cadre, rendu à sa taille réelle, tienne dans l'espace disponible. */
+function useFitScale(width, height) {
+  const ref = useRef(null);
+  const [scale, setScale] = useState(1);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return undefined;
+    const update = () => {
+      const next = Math.min(1, node.clientWidth / width, node.clientHeight / height);
+      if (next > 0) setScale(next);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [width, height]);
+  return [ref, scale];
+}
+
 function DeviceFrame({ device, children }) {
+  const size = DEVICE_SIZES[device] ?? DEVICE_SIZES.mobile;
+  const frameWidth = size.width + FRAME_PADDING * 2;
+  const frameHeight = size.height + FRAME_PADDING * 2;
+  const [fitRef, scale] = useFitScale(frameWidth, frameHeight);
+
   if (device === 'desktop') {
     return (
       <div className="h-full w-full overflow-hidden rounded-lg border border-white/10 bg-white">
@@ -3978,15 +4013,15 @@ function DeviceFrame({ device, children }) {
 
   const isTablet = device === 'tablet';
   return (
+    <div ref={fitRef} className="relative h-full w-full overflow-hidden">
     <div
-      className={`relative flex flex-col bg-zinc-950 p-3 shadow-2xl ring-1 ring-white/10 ${
+      className={`absolute left-1/2 top-1/2 flex flex-col bg-zinc-950 p-3 shadow-2xl ring-1 ring-white/10 ${
         isTablet ? 'rounded-[28px]' : 'rounded-[52px]'
       }`}
       style={{
-        height: '100%',
-        maxHeight: isTablet ? 1180 : 844,
-        maxWidth: '100%',
-        aspectRatio: isTablet ? '820 / 1180' : '390 / 844',
+        width: frameWidth,
+        height: frameHeight,
+        transform: `translate(-50%, -50%) scale(${scale})`,
       }}
     >
       {!isTablet && (
@@ -4017,6 +4052,7 @@ function DeviceFrame({ device, children }) {
         )}
       </div>
     </div>
+    </div>
   );
 }
 
@@ -4043,7 +4079,7 @@ function Workspace({ view, device, sidebarOpen, consoleOpen, onToggleConsole }) 
               <DeviceFrame device={device}>
                 <SandpackPreview
                   showOpenInCodeSandbox={false}
-                  showRefreshButton
+                  showRefreshButton={false}
                   showSandpackErrorOverlay
                   style={{ height: '100%', width: '100%' }}
                 />
