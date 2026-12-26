@@ -494,6 +494,7 @@ export function configurePreviewRouter(config) {
     }),
     layouts: layouts,
     rootStack: config.rootStack || {},
+    rootLayout: config.rootLayout ? lazyModule(config.rootLayout, '_layout') : null,
   };
   history = [{ path: table.initial, query: '' }];
   index = 0;
@@ -702,7 +703,7 @@ function collectScreenConfigs(children) {
   var out = [];
   React.Children.forEach(children, function (child) {
     if (!React.isValidElement(child)) return;
-    if (child.type === React.Fragment) {
+    if (child.type === React.Fragment || child.type === Protected) {
       out = out.concat(collectScreenConfigs(child.props.children));
       return;
     }
@@ -843,10 +844,63 @@ function StackScreen(props) {
   return React.createElement(FramedScreen, { header: shown && props.route ? title : null }, props.children);
 }
 
-function StackRoot() {
+/* Signale que le layout racine a affiché son navigateur (Stack, Tabs ou Slot). */
+var rootMounted = false;
+function useRootMounted(layout) {
+  var isRoot = Boolean(layout && layout.isRoot);
+  React.useEffect(function () {
+    if (isRoot) rootMounted = true;
+  }, [isRoot]);
+}
+
+/* Stack.Protected / Tabs.Protected : noms d'écrans autorisés et bloqués selon guard. */
+function collectGuards(children, open, out) {
+  React.Children.forEach(children, function (child) {
+    if (!React.isValidElement(child)) return;
+    if (child.type === Protected) collectGuards(child.props.children, open && Boolean(child.props.guard), out);
+    else if (child.type === React.Fragment) collectGuards(child.props.children, open, out);
+    else if (child.props && typeof child.props.name === 'string') (open ? out.allowed : out.blocked).push(child.props.name);
+  });
+  return out;
+}
+
+function Protected() {
+  return null;
+}
+
+/* Écran courant bloqué par un guard : renvoie l'adresse du premier écran autorisé. */
+function guardRedirect(children, dir, route) {
+  if (!route) return null;
+  var guards = collectGuards(children, true, { allowed: [], blocked: [] });
+  if (guards.blocked.length === 0) return null;
+  var prefix = dir ? dir + '/' : '';
+  function matches(name, key) {
+    return key === prefix + name || key.indexOf(prefix + name + '/') === 0;
+  }
+  var isBlocked = guards.blocked.some(function (name) { return matches(name, route.key); });
+  if (!isBlocked) return null;
+  for (var i = 0; i < guards.allowed.length; i++) {
+    var candidates = table.routes.filter(function (item) { return matches(guards.allowed[i], item.key) && item.href.indexOf('[') < 0; });
+    var target = candidates.find(function (item) { return item.base === 'index'; }) || candidates[0];
+    if (target) return target.href;
+  }
+  return null;
+}
+
+function useGuards(children, dir, route) {
+  var target = guardRedirect(children, dir, route);
+  React.useEffect(function () {
+    if (target) navigate(target, 'replace');
+  }, [target]);
+  return Boolean(target);
+}
+
+function StackRoot(props) {
   var outlet = React.useContext(OutletContext);
   var layout = React.useContext(LayoutContext);
   var loc = useLocation();
+  useRootMounted(layout);
+  if (useGuards(props.children, layout.dir, loc.route)) return null;
   return React.createElement(StackScreen, { config: layout.stack, dir: layout.dir, route: loc.route }, outlet);
 }
 
@@ -854,8 +908,12 @@ function TabsRoot(props) {
   var outlet = React.useContext(OutletContext);
   var layout = React.useContext(LayoutContext);
   var loc = useLocation();
+  useRootMounted(layout);
+  var redirecting = useGuards(props.children, layout.dir, loc.route);
   var screenOptions = resolveOptions(props.screenOptions, {});
   var items = tabItems(layout.dir, collectScreenConfigs(props.children));
+  var blocked = collectGuards(props.children, true, { allowed: [], blocked: [] }).blocked;
+  if (redirecting) outlet = null;
   var activeItem = null;
   items.forEach(function (item) {
     if (loc.route && item.route.key === loc.route.key) activeItem = item;
@@ -871,7 +929,7 @@ function TabsRoot(props) {
   var inactive = screenOptions.tabBarInactiveTintColor || '#8e8e93';
   var barStyle = screenOptions.tabBarStyle && typeof screenOptions.tabBarStyle === 'object' ? screenOptions.tabBarStyle : {};
   var visible = items.filter(function (item) {
-    return item.options.href !== null;
+    return item.options.href !== null && blocked.indexOf(item.name) < 0;
   });
   var showBar = barStyle.display !== 'none' && visible.length > 0;
 
@@ -960,12 +1018,15 @@ function ScreenConfig() {
 
 StackRoot.Screen = ScreenConfig;
 TabsRoot.Screen = ScreenConfig;
+StackRoot.Protected = Protected;
+TabsRoot.Protected = Protected;
 
 export const Stack = StackRoot;
 export const Tabs = TabsRoot;
 
 export function Slot() {
   var outlet = React.useContext(OutletContext);
+  useRootMounted(React.useContext(LayoutContext));
   return outlet || null;
 }
 
@@ -1092,14 +1153,66 @@ function renderRoute(route) {
       ),
     );
   }
-  return React.createElement(StackScreen, { config: table.rootStack, dir: '', route: route }, outlet);
+  return outlet;
+}
+
+var ROOT_LAYOUT_TIMEOUT_MS = 20000;
+
+class RootLayoutBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { failed: false };
+  }
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error) {
+    this.props.onFail('erreur : ' + (error && error.message ? error.message : error));
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
+/*
+ * Démarrage réel : le _layout racine du projet est exécuté (providers, intro, redirections).
+ * S'il échoue ou n'affiche aucun navigateur, l'aperçu direct des écrans prend le relais.
+ */
+export function PreviewRootShell(props) {
+  var loc = useLocation();
+  var failed = React.useState(false);
+  var setFailed = failed[1];
+  var fail = React.useCallback(function (reason) {
+    console.warn('[expo-router] app/_layout non exécuté (' + reason + '). Affichage direct des écrans.');
+    setFailed(true);
+  }, [setFailed]);
+  React.useEffect(function () {
+    var timer = setTimeout(function () {
+      if (!rootMounted) fail('aucun Stack, Tabs ou Slot affiché après ' + ROOT_LAYOUT_TIMEOUT_MS / 1000 + ' s');
+    }, ROOT_LAYOUT_TIMEOUT_MS);
+    return function () { clearTimeout(timer); };
+  }, [fail]);
+  if (failed[0] || !table.rootLayout) return props.fallback;
+  return React.createElement(
+    ScreenContext.Provider,
+    { value: loc },
+    React.createElement(
+      OutletContext.Provider,
+      { value: loc.route ? renderRoute(loc.route) : NotFoundView(loc.path, table.initial) },
+      React.createElement(
+        LayoutContext.Provider,
+        { value: { dir: '', stack: table.rootStack, isRoot: true } },
+        React.createElement(RootLayoutBoundary, { onFail: fail }, suspended(React.createElement(table.rootLayout))),
+      ),
+    ),
+  );
 }
 
 export function PreviewRouterShell() {
   var loc = useLocation();
   var content = null;
   if (table && loc.route) {
-    content = renderRoute(loc.route);
+    content = React.createElement(StackScreen, { config: table.rootStack, dir: '', route: loc.route }, renderRoute(loc.route));
   } else if (table) {
     content = NotFoundView(loc.path, table.initial);
   }
@@ -2100,6 +2213,17 @@ export function createNavigationContainerRef() {
   };
 }
 
+/* Écran chargé à la demande : son module n'est évalué qu'au premier affichage. */
+export function __previewLazyScreen(load, name) {
+  return React.lazy(function () {
+    return load().then(function (mod) {
+      var component = mod && mod[name];
+      if (!component) throw new Error('export introuvable : ' + name);
+      return { default: component };
+    });
+  });
+}
+
 class PaneErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -2348,7 +2472,8 @@ function createNavigatorKind(kind) {
           React.createElement(NavContext.Provider, { value: navigation },
             React.createElement(FocusContext.Provider, { value: active },
               React.createElement('div', { style: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, display: active ? 'flex' : 'none', flexDirection: 'column', overflow: 'hidden' } },
-                React.createElement(PaneErrorBoundary, { name: r.name }, pane)))));
+                React.createElement(PaneErrorBoundary, { name: r.name },
+                  React.createElement(React.Suspense, { fallback: null }, pane))))));
       });
 
     var children = [];
@@ -2468,6 +2593,393 @@ export { DefaultTheme, DarkTheme };
 export default {};
 `;
 
+/** Mock expo-video : lecteur réel pour une URL, fin simulée pour une vidéo locale absente. */
+const EXPO_VIDEO_MOCK = `import React from 'react';
+
+function sourceUri(source) {
+  if (typeof source === 'string') return source;
+  if (source && typeof source === 'object') return source.uri || (typeof source.default === 'string' ? source.default : '');
+  return '';
+}
+
+function isPlayable(uri) {
+  return /^(https?:|blob:|data:video)/.test(uri);
+}
+
+/*
+ * Lecteur vidéo de l'aperçu. Une URL lisible passe par un élément video réel.
+ * Une vidéo locale, absente de l'aperçu, est simulée : prête puis terminée au bout d'une seconde,
+ * pour que les écrans qui attendent la fin d'une intro continuent leur parcours.
+ */
+class PreviewVideoPlayer {
+  constructor(source) {
+    this.listeners = {};
+    this.timers = [];
+    this.element = null;
+    this.playing = false;
+    this.loop = false;
+    this.muted = false;
+    this.volume = 1;
+    this.playbackRate = 1;
+    this.currentTime = 0;
+    this.duration = 0;
+    this.status = 'idle';
+    this.source = source;
+  }
+  addListener(name, callback) {
+    var self = this;
+    var list = this.listeners[name] || (this.listeners[name] = []);
+    list.push(callback);
+    return {
+      remove: function () {
+        self.listeners[name] = (self.listeners[name] || []).filter(function (item) { return item !== callback; });
+      },
+    };
+  }
+  removeListener(name, callback) {
+    this.listeners[name] = (this.listeners[name] || []).filter(function (item) { return item !== callback; });
+  }
+  removeAllListeners() { this.listeners = {}; }
+  emit(name, payload) {
+    (this.listeners[name] || []).slice().forEach(function (callback) { callback(payload); });
+  }
+  setStatus(status, error) {
+    var old = this.status;
+    this.status = status;
+    this.emit('statusChange', { status: status, oldStatus: old, error: error });
+  }
+  setPlaying(value) {
+    if (this.playing === value) return;
+    this.playing = value;
+    this.emit('playingChange', { isPlaying: value, oldIsPlaying: !value });
+  }
+  clearTimers() {
+    this.timers.forEach(clearTimeout);
+    this.timers = [];
+  }
+  simulate() {
+    var self = this;
+    this.clearTimers();
+    this.timers.push(setTimeout(function () {
+      self.duration = 1;
+      self.setStatus('readyToPlay');
+    }, 200));
+    this.timers.push(setTimeout(function () {
+      self.currentTime = self.duration;
+      if (self.loop) return;
+      self.setPlaying(false);
+      self.emit('playToEnd');
+    }, 1200));
+  }
+  attach(element) {
+    this.element = element;
+    if (!element) return;
+    element.loop = this.loop;
+    element.muted = this.muted;
+    element.volume = this.volume;
+    if (this.playing) this.startElement();
+  }
+  startElement() {
+    var element = this.element;
+    var result = element.play();
+    if (result && result.catch) {
+      result.catch(function () {
+        element.muted = true;
+        var retry = element.play();
+        if (retry && retry.catch) retry.catch(function () {});
+      });
+    }
+  }
+  play() {
+    this.setPlaying(true);
+    if (!isPlayable(sourceUri(this.source))) this.simulate();
+    else if (this.element) this.startElement();
+  }
+  pause() {
+    this.clearTimers();
+    this.setPlaying(false);
+    if (this.element) this.element.pause();
+  }
+  replace(source) {
+    this.source = source;
+    this.emit('sourceChange', { source: source });
+    if (this.playing && !isPlayable(sourceUri(source))) this.simulate();
+  }
+  replaceAsync(source) {
+    this.replace(source);
+    return Promise.resolve();
+  }
+  replay() {
+    this.currentTime = 0;
+    if (this.element) this.element.currentTime = 0;
+    this.play();
+  }
+  seekBy(seconds) {
+    this.currentTime += seconds;
+    if (this.element) this.element.currentTime += seconds;
+  }
+  generateThumbnailsAsync() { return Promise.resolve([]); }
+  release() {
+    this.clearTimers();
+    this.listeners = {};
+  }
+}
+
+export function createVideoPlayer(source) {
+  return new PreviewVideoPlayer(source);
+}
+
+export function useVideoPlayer(source, setup) {
+  var state = React.useState(function () {
+    var player = new PreviewVideoPlayer(source);
+    if (typeof setup === 'function') setup(player);
+    return player;
+  });
+  return state[0];
+}
+
+function flatten(style) {
+  if (Array.isArray(style)) return Object.assign.apply(null, [{}].concat(style.map(flatten)));
+  return style && typeof style === 'object' ? style : {};
+}
+
+export const VideoView = React.forwardRef(function VideoView(props, ref) {
+  var player = props.player;
+  var uri = sourceUri(player && player.source);
+  var elementRef = React.useRef(null);
+  React.useImperativeHandle(ref, function () {
+    return {
+      enterFullscreen: function () { return Promise.resolve(); },
+      exitFullscreen: function () { return Promise.resolve(); },
+      startPictureInPicture: function () { return Promise.resolve(); },
+      stopPictureInPicture: function () { return Promise.resolve(); },
+    };
+  });
+  React.useEffect(function () {
+    if (!player || !player.attach || !elementRef.current) return undefined;
+    player.attach(elementRef.current);
+    return function () { player.attach(null); };
+  }, [player, uri]);
+  var style = Object.assign({ display: 'block', backgroundColor: '#000000' }, flatten(props.style));
+  if (!isPlayable(uri)) return React.createElement('div', { style: style, 'aria-label': 'Vidéo non disponible dans l aperçu' });
+  return React.createElement('video', {
+    ref: elementRef,
+    src: uri,
+    playsInline: true,
+    controls: props.nativeControls !== false,
+    style: Object.assign(style, { objectFit: props.contentFit || 'contain' }),
+    onLoadedMetadata: function (event) {
+      player.duration = event.currentTarget.duration || 0;
+      player.setStatus('readyToPlay');
+    },
+    onTimeUpdate: function (event) { player.currentTime = event.currentTarget.currentTime; },
+    onError: function () { player.setStatus('error', { message: 'Vidéo illisible' }); },
+    onEnded: function () {
+      player.setPlaying(false);
+      player.emit('playToEnd');
+    },
+  });
+});
+
+export function isPictureInPictureSupported() { return false; }
+export function clearVideoCacheAsync() { return Promise.resolve(); }
+export function setVideoCacheSizeAsync() { return Promise.resolve(); }
+export function getCurrentVideoCacheSize() { return 0; }
+
+export default { VideoView: VideoView, useVideoPlayer: useVideoPlayer, createVideoPlayer: createVideoPlayer };
+`;
+
+/** Mock expo-audio : lecteurs et enregistreurs silencieux. */
+const EXPO_AUDIO_MOCK = `import React from 'react';
+
+var GRANTED = { status: 'granted', granted: true, canAskAgain: true, expires: 'never' };
+
+function subscription() {
+  return { remove: function () {} };
+}
+
+/* Audio silencieux : l'interface réagit (lecture, pause) sans produire de son. */
+export function createAudioPlayer(source) {
+  return {
+    id: 'preview-audio', source: source, playing: false, paused: true, muted: false, loop: false, volume: 1,
+    playbackRate: 1, currentTime: 0, duration: 0, isLoaded: true, isBuffering: false,
+    play: function () { this.playing = true; this.paused = false; },
+    pause: function () { this.playing = false; this.paused = true; },
+    replace: function (next) { this.source = next; },
+    seekTo: function (seconds) { this.currentTime = seconds; return Promise.resolve(); },
+    setPlaybackRate: function (rate) { this.playbackRate = rate; },
+    addListener: subscription,
+    removeAllListeners: function () {},
+    remove: function () {},
+    release: function () {},
+  };
+}
+
+export function useAudioPlayer(source) {
+  return React.useState(function () { return createAudioPlayer(source); })[0];
+}
+
+export function useAudioPlayerStatus(player) {
+  return {
+    playing: Boolean(player && player.playing), currentTime: player ? player.currentTime : 0, duration: 0,
+    isLoaded: true, isBuffering: false, didJustFinish: false, mute: false, loop: false, playbackRate: 1,
+  };
+}
+
+export function useAudioRecorder() {
+  return React.useState(function () {
+    return {
+      uri: null, isRecording: false, currentTime: 0,
+      prepareToRecordAsync: function () { return Promise.resolve(); },
+      record: function () { this.isRecording = true; },
+      pause: function () { this.isRecording = false; },
+      stop: function () { this.isRecording = false; return Promise.resolve(); },
+      getStatus: function () { return { isRecording: this.isRecording, durationMillis: 0, canRecord: true }; },
+      addListener: subscription,
+    };
+  })[0];
+}
+
+export function useAudioRecorderState(recorder) {
+  return { isRecording: Boolean(recorder && recorder.isRecording), durationMillis: 0, canRecord: true, metering: -160 };
+}
+
+export function useAudioSampleListener() {}
+export function setAudioModeAsync() { return Promise.resolve(); }
+export function setIsAudioActiveAsync() { return Promise.resolve(); }
+export function requestRecordingPermissionsAsync() { return Promise.resolve(GRANTED); }
+export function getRecordingPermissionsAsync() { return Promise.resolve(GRANTED); }
+
+export const RecordingPresets = { HIGH_QUALITY: {}, LOW_QUALITY: {} };
+export const AudioQuality = { MIN: 0, LOW: 32, MEDIUM: 64, HIGH: 96, MAX: 127 };
+export const AudioModule = {
+  requestRecordingPermissionsAsync: requestRecordingPermissionsAsync,
+  getRecordingPermissionsAsync: getRecordingPermissionsAsync,
+  setAudioModeAsync: setAudioModeAsync,
+};
+
+export default AudioModule;
+`;
+
+/** Mock react-native-gesture-handler : composants react-native-web et toucher simple. */
+const GESTURE_HANDLER_MOCK = `import React from 'react';
+import * as RNW from 'react-native-web';
+
+export const ScrollView = RNW.ScrollView;
+export const FlatList = RNW.FlatList;
+export const Switch = RNW.Switch;
+export const TextInput = RNW.TextInput;
+export const RefreshControl = RNW.RefreshControl;
+export const Pressable = RNW.Pressable;
+export const TouchableOpacity = RNW.TouchableOpacity;
+export const TouchableHighlight = RNW.TouchableHighlight;
+export const TouchableWithoutFeedback = RNW.TouchableWithoutFeedback;
+export const TouchableNativeFeedback = RNW.TouchableOpacity;
+export const RectButton = RNW.Pressable;
+export const BorderlessButton = RNW.Pressable;
+export const BaseButton = RNW.Pressable;
+export const PureNativeButton = RNW.Pressable;
+
+/* Comme dans la bibliothèque : la racine occupe tout l'espace, sauf style contraire. */
+export function GestureHandlerRootView(props) {
+  return React.createElement(RNW.View, Object.assign({}, props, { style: [{ flex: 1 }, props.style] }));
+}
+
+export function gestureHandlerRootHOC(Component) {
+  return function WithGestureRoot(props) {
+    return React.createElement(GestureHandlerRootView, null, React.createElement(Component, props));
+  };
+}
+
+function Passthrough(props) {
+  return React.createElement(React.Fragment, null, props.children);
+}
+
+export const PanGestureHandler = Passthrough;
+export const TapGestureHandler = Passthrough;
+export const LongPressGestureHandler = Passthrough;
+export const PinchGestureHandler = Passthrough;
+export const RotationGestureHandler = Passthrough;
+export const FlingGestureHandler = Passthrough;
+export const NativeViewGestureHandler = Passthrough;
+
+function makeGesture(kind) {
+  var gesture = { kind: kind, handlers: {}, children: [] };
+  var proxy = new Proxy(gesture, {
+    get: function (target, key) {
+      if (key in target || typeof key === 'symbol') return target[key];
+      return function (value) {
+        if (typeof value === 'function') target.handlers[key] = value;
+        return proxy;
+      };
+    },
+  });
+  return proxy;
+}
+
+function compose(kind) {
+  return function () {
+    var gesture = makeGesture(kind);
+    gesture.children = Array.prototype.slice.call(arguments);
+    return gesture;
+  };
+}
+
+export const Gesture = {
+  Tap: function () { return makeGesture('tap'); },
+  LongPress: function () { return makeGesture('longPress'); },
+  Pan: function () { return makeGesture('pan'); },
+  Pinch: function () { return makeGesture('pinch'); },
+  Rotation: function () { return makeGesture('rotation'); },
+  Fling: function () { return makeGesture('fling'); },
+  Hover: function () { return makeGesture('hover'); },
+  Native: function () { return makeGesture('native'); },
+  Manual: function () { return makeGesture('manual'); },
+  ForceTouch: function () { return makeGesture('forceTouch'); },
+  Race: compose('race'),
+  Simultaneous: compose('simultaneous'),
+  Exclusive: compose('exclusive'),
+};
+
+function runTap(gesture, event) {
+  if (!gesture) return;
+  if (gesture.kind === 'tap') {
+    ['onBegin', 'onStart', 'onEnd', 'onFinalize'].forEach(function (name) {
+      if (gesture.handlers[name]) gesture.handlers[name](event, true);
+    });
+  }
+  gesture.children.forEach(function (child) { runTap(child, event); });
+}
+
+/* Seul le toucher simple est simulé ; glisser et pincer restent sans effet dans l'aperçu. */
+export function GestureDetector(props) {
+  return React.createElement(
+    'div',
+    {
+      style: { display: 'contents' },
+      onClick: function (event) {
+        runTap(props.gesture, { x: event.clientX, y: event.clientY, absoluteX: event.clientX, absoluteY: event.clientY, numberOfPointers: 1 });
+      },
+    },
+    props.children,
+  );
+}
+
+export const Swipeable = React.forwardRef(function Swipeable(props, ref) {
+  React.useImperativeHandle(ref, function () {
+    return { close: function () {}, openLeft: function () {}, openRight: function () {}, reset: function () {} };
+  });
+  return React.createElement(RNW.View, { style: props.containerStyle }, props.children);
+});
+
+export const DrawerLayout = Passthrough;
+export const State = { UNDETERMINED: 0, FAILED: 1, BEGAN: 2, CANCELLED: 3, ACTIVE: 4, END: 5 };
+export const Directions = { RIGHT: 1, LEFT: 2, UP: 4, DOWN: 8 };
+export function enableLegacyWebImplementation() {}
+
+export default Swipeable;
+`;
+
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
   { pattern: '@react-navigation', file: '__react_navigation.js', build: () => REACT_NAVIGATION_MOCK },
@@ -2486,6 +2998,9 @@ const VIRTUAL_MODULES = [
   { pattern: '@react-native-async-storage/async-storage', file: '__async_storage.js', build: () => ASYNC_STORAGE_MOCK },
   { pattern: 'expo-secure-store', file: '__secure_store.js', build: () => EXPO_SECURE_STORE_MOCK },
   { pattern: 'expo-image', file: '__expo_image.js', build: () => EXPO_IMAGE_MOCK },
+  { pattern: 'expo-video', file: '__expo_video.js', build: () => EXPO_VIDEO_MOCK },
+  { pattern: 'expo-audio', file: '__expo_audio.js', build: () => EXPO_AUDIO_MOCK },
+  { pattern: 'react-native-gesture-handler', file: '__gesture_handler.js', build: () => GESTURE_HANDLER_MOCK },
   { pattern: 'expo-font', file: '__expo_font.js', build: () => EXPO_FONT_MOCK },
   { pattern: 'expo-splash-screen', file: '__splash_screen.js', build: () => EXPO_SPLASH_SCREEN_MOCK },
   { pattern: 'expo-linking', file: '__linking.js', build: () => EXPO_LINKING_MOCK },
@@ -2738,6 +3253,7 @@ function buildRouterTable(rawFiles, entryPath) {
   return {
     routes,
     layouts,
+    rootLayoutFile: layoutByDir[''] ?? null,
     rootStack: staticStackConfig(layoutByDir[''] ? rawFiles[layoutByDir['']] : undefined),
     initial: initialRoute ? initialRoute.href : '/',
   };
@@ -2747,7 +3263,7 @@ function buildRouterTable(rawFiles, entryPath) {
  * Code généré pour le shell Expo Router : imports des écrans et layouts, table de routes
  * et élément rendu. Tous les écrans sont importés au démarrage pour que la navigation soit complète.
  */
-function buildRouterSetup(routerTable) {
+function buildRouterSetup(routerTable, runRootLayout) {
   // Chargement différé : chaque écran est un import() évalué au premier rendu de sa route.
   const loaderFor = (file) => `() => import(${JSON.stringify(`./${stripExtension(file)}`)})`;
 
@@ -2761,10 +3277,11 @@ function buildRouterSetup(routerTable) {
   );
 
   return {
-    imports: "import { PreviewRouterShell, configurePreviewRouter } from './__expo_router.js';",
+    imports: "import { PreviewRootShell, PreviewRouterShell, configurePreviewRouter } from './__expo_router.js';",
     body: `configurePreviewRouter({
   initial: ${JSON.stringify(routerTable.initial)},
   rootStack: ${JSON.stringify(routerTable.rootStack)},
+  rootLayout: ${runRootLayout ? loaderFor(routerTable.rootLayoutFile) : 'null'},
   routes: [
 ${routeLines.join('\n')}
   ],
@@ -2773,6 +3290,7 @@ ${layoutLines.join('\n')}
   },
 });`,
     element: '<PreviewRouterShell />',
+    runRootLayout,
   };
 }
 
@@ -3164,10 +3682,42 @@ function rewriteAssetImports(code, filePath, assetModuleOf, missing) {
     });
 }
 
+/**
+ * React Navigation : un écran importé et utilisé uniquement dans component={Ecran} est chargé à la demande,
+ * pour qu'une erreur à l'initialisation de son module reste cantonnée à cet écran.
+ */
+function lazifyNavigatorScreens(code) {
+  if (!/from\s*(['"])@react-navigation\//.test(code)) return code;
+  const isScreenOnly = (name) => {
+    const pattern = escapeRegex(name);
+    const total = [...code.matchAll(new RegExp(`(?<![\\w$.])${pattern}(?![\\w$])`, 'g'))].length;
+    const asComponent = [...code.matchAll(new RegExp(`\\bcomponent\\s*=\\s*\\{\\s*${pattern}\\s*\\}`, 'g'))].length;
+    // Une occurrence est l'import ; un nom identique au composant peut aussi être le nom de route entre guillemets.
+    const quoted = [...code.matchAll(new RegExp(`(['"\`])${pattern}\\1`, 'g'))].length;
+    const inPath = [...code.matchAll(new RegExp(`from\\s*(['"])[^'"]*/${pattern}\\1`, 'g'))].length;
+    return asComponent > 0 && total - quoted - inPath === asComponent + 1;
+  };
+  let used = false;
+  const lazy = (name, specifier, exported) => {
+    used = true;
+    return `const ${name} = __previewLazyScreen(() => import(${JSON.stringify(specifier)}), ${JSON.stringify(exported)});`;
+  };
+  const output = code
+    .replace(/^import\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])((?:\.{1,2}|@|~)\/[^'"]+)\2;?/gm, (statement, name, _, specifier) =>
+      isScreenOnly(name) ? lazy(name, specifier, 'default') : statement,
+    )
+    .replace(/^import\s*\{([^}]*)\}\s*from\s*(['"])((?:\.{1,2}|@|~)\/[^'"]+)\2;?/gm, (statement, list, _, specifier) => {
+      const names = list.split(',').map((item) => item.trim()).filter(Boolean);
+      if (names.length === 0 || !names.every((name) => /^[A-Za-z_$][\w$]*$/.test(name) && isScreenOnly(name))) return statement;
+      return names.map((name) => lazy(name, specifier, name)).join(' ');
+    });
+  return used ? `import { __previewLazyScreen } from '@react-navigation/native';\n${output}` : code;
+}
+
 function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf, missingAssets) {
   // Alias @/ et ~/ d'abord, puis modules mockés : chemin relatif calculé selon la profondeur du fichier dans Sandpack.
   const importPattern = buildModuleImportPattern(modules);
-  let output = rewriteAliasImports(rewriteAssetImports(rewriteCdnImports(code), filePath, assetModuleOf, missingAssets), filePath, rawFiles).replace(
+  let output = rewriteAliasImports(rewriteAssetImports(rewriteCdnImports(lazifyNavigatorScreens(code)), filePath, assetModuleOf, missingAssets), filePath, rawFiles).replace(
     importPattern,
     (_, quote, specifier) => {
       const target = modules.find((module) => module.pattern === specifier).file;
@@ -3795,6 +4345,9 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   }
   const routerTable = isExpoRouter ? buildRouterTable(rawFiles, entryPath) : null;
   const useRouterShell = Boolean(routerTable && routerTable.routes.length > 0);
+  // Sans écran imposé, l'app démarre comme sur un téléphone : son _layout racine est exécuté.
+  const hasRootLayout = Boolean(useRouterShell && routerTable.rootLayoutFile);
+  const runRootLayout = hasRootLayout && !routeOverride;
 
   if (!entryPath && !mainPath) {
     throw new ImportError(
@@ -3906,7 +4459,7 @@ globalThis.process.env = { ...(globalThis.process.env ?? {}), ...${JSON.stringif
       )
       .join(',\n  ');
     const screenSetup = useRouterShell
-      ? buildRouterSetup(routerTable)
+      ? buildRouterSetup(routerTable, runRootLayout)
       : {
           imports: `import * as AppModule from './${stripExtension(entryPath)}';`,
           body: 'const App = AppModule.default ?? AppModule.App;',
@@ -3930,12 +4483,16 @@ function withProviders(node) {
   return PREVIEW_PROVIDERS.reduceRight((child, entry) => React.createElement(entry.Component, entry.props, child), node);
 }
 
-${isExpo ? EXPO_ROOT_STYLE_CODE : ''}createRoot(document.getElementById('root')).render(
-  <React.StrictMode>
+${isExpo ? EXPO_ROOT_STYLE_CODE : ''}${/* StrictMode rejoue les effets, ce qu'Expo ne fait pas : une redirection de démarrage serait perdue. */ ''}createRoot(document.getElementById('root')).render(
+  <${isExpo ? 'React.Fragment' : 'React.StrictMode'}>
     <PreviewErrorBoundary>
-      {withProviders(${screenSetup.element})}
+      ${
+        screenSetup.runRootLayout
+          ? `<PreviewRootShell fallback={withProviders(${screenSetup.element})} />`
+          : `{withProviders(${screenSetup.element})}`
+      }
     </PreviewErrorBoundary>
-  </React.StrictMode>
+  </${isExpo ? 'React.Fragment' : 'React.StrictMode'}>
 );
 `,
     };
@@ -3952,7 +4509,8 @@ ${isExpo ? EXPO_ROOT_STYLE_CODE : ''}createRoot(document.getElementById('root'))
   return {
     id: `${Date.now()}`,
     routes: isExpoRouter ? listRoutes(rawFiles) : [],
-    activeRoute: entryPath,
+    activeRoute: runRootLayout ? '' : entryPath,
+    hasRootLayout,
     name: pkg.name || label,
     label,
     kind,
@@ -4620,9 +5178,14 @@ function StudioApp() {
             <span className="text-xs font-medium text-zinc-500">Écran</span>
             <select
               value={compiled.activeRoute ?? ''}
-              onChange={(event) => setRouteOverride(event.target.value)}
+              onChange={(event) => setRouteOverride(event.target.value || null)}
               className="max-w-[220px] bg-transparent text-sm text-zinc-100 focus-visible:outline-none"
             >
+              {compiled.hasRootLayout && (
+                <option value="" className="bg-zinc-900">
+                  Démarrage réel
+                </option>
+              )}
               {compiled.routes.map((route) => (
                 <option key={route.path} value={route.path} className="bg-zinc-900">
                   {route.label}
