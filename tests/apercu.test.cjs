@@ -16,6 +16,7 @@ const START_TIMEOUT = 120000;
 
 let passed = 0;
 let failed = 0;
+let current = null;
 function check(ok, name, detail = '') {
   if (ok) passed += 1;
   else failed += 1;
@@ -62,6 +63,7 @@ async function openProject(browser, name, firstText, { blockTailwind = false } =
   const frame = page.frameLocator('iframe').first();
   await frame.getByText(firstText).first().waitFor({ timeout: START_TIMEOUT });
   check(true, `${name} : démarre`);
+  current = { frame, logs };
   return {
     page,
     frame,
@@ -173,10 +175,16 @@ async function main() {
     await waitForServer();
     browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
     for (const [name, run] of Object.entries(CASES)) {
+      current = null;
       try {
         const app = await run(browser);
         await app.context.close();
       } catch (error) {
+        if (current) {
+          const text = await current.frame.locator('body').innerText({ timeout: 3000 }).catch(() => '(illisible)');
+          console.log(`  affiché : ${JSON.stringify(text.slice(0, 400))}`);
+          console.log(`  console : ${JSON.stringify(current.logs.slice(-12).map((line) => line.slice(0, 200)))}`);
+        }
         check(false, `${name} : interrompu`, error.message.split('\n')[0]);
       }
     }
