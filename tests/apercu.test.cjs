@@ -1,7 +1,7 @@
 /**
  * Tests de l'aperçu dans le vrai bundler Sandpack : chaque projet de tests/projets est importé en ZIP
  * dans le studio compilé (dist/), puis utilisé comme par un visiteur.
- * Lancement : npm run build && npm test
+ * Lancement : npm run build:studio && npm test
  */
 const fs = require('fs');
 const path = require('path');

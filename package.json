@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "node scripts/construire-alpha.mjs",
     "preview": "vite preview",
-    "test": "node tests/apercu.test.cjs"
+    "test": "node tests/apercu.test.cjs",
+    "build:studio": "vite build",
+    "test:alpha": "node tests/alpha.test.cjs"
   },
   "dependencies": {
     "@codesandbox/sandpack-react": "^2.19.8",

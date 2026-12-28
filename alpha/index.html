@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="robots" content="noindex" />
+    <title>LUZZY AI</title>
+    <link rel="icon" href="/app/favicon.ico" />
+    <style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0b0d; }
+      #telephone { position: fixed; left: 50%; top: 50%; width: 414px; height: 868px; padding: 12px; border-radius: 58px; background: #18181b; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 40px 90px rgba(0, 0, 0, 0.6); }
+      #ecran { position: relative; width: 390px; height: 844px; border-radius: 46px; overflow: hidden; background: #000; }
+      iframe { display: block; width: 100%; height: 100%; border: 0; background: #000; }
+      .bouton { position: absolute; width: 3px; border-radius: 2px; background: #3f3f46; }
+      #etat { position: absolute; inset: 0 0 auto; height: 47px; padding: 13px 28px 0; display: flex; justify-content: space-between; align-items: flex-start; font: 600 15px/20px system-ui, sans-serif; color: #fff; pointer-events: none; }
+      #etat svg { height: 20px; }
+      #ilot { position: absolute; left: 50%; top: 8px; width: 112px; height: 28px; margin-left: -56px; border-radius: 14px; background: #000; pointer-events: none; }
+      #accueil { position: absolute; left: 50%; bottom: 8px; width: 134px; height: 5px; margin-left: -67px; border-radius: 3px; background: #fff; pointer-events: none; }
+      #telephone.sombre #etat { color: #000; }
+      #telephone.sombre #accueil { background: #000; }
+      /* Sur un vrai téléphone : l'app seule, plein écran. */
+      .mobile #telephone { inset: 0; width: auto; height: 100vh; height: 100dvh; padding: 0; border-radius: 0; box-shadow: none; transform: none !important; }
+      .mobile #ecran { width: 100%; height: 100%; border-radius: 0; }
+      .mobile .decor { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <main id="telephone">
+      <span class="bouton decor" style="left: -3px; top: 130px; height: 32px"></span>
+      <span class="bouton decor" style="left: -3px; top: 190px; height: 64px"></span>
+      <span class="bouton decor" style="left: -3px; top: 268px; height: 64px"></span>
+      <span class="bouton decor" style="right: -3px; top: 215px; height: 96px"></span>
+      <div id="ecran">
+        <div id="etat" class="decor" aria-hidden="true">
+          <span>9:41</span>
+          <svg width="66" height="20" viewBox="0 0 66 20" fill="currentColor">
+            <rect x="0" y="11" width="3" height="4" rx=".8" /><rect x="4.6" y="9" width="3" height="6" rx=".8" /><rect x="9.2" y="6.5" width="3" height="8.5" rx=".8" /><rect x="13.8" y="4" width="3" height="11" rx=".8" />
+            <path d="M23 8.300a10 10 0 0 1 14 0M25.600 11a6.300 6.300 0 0 1 8.800 0" fill="none" stroke="currentColor" stroke-width="1.700" stroke-linecap="round" /><circle cx="30" cy="13.900" r="1.100" />
+            <rect x="42.500" y="4.500" width="21" height="10" rx="3" fill="none" stroke="currentColor" /><rect x="44.500" y="6.500" width="17" height="6" rx="1.200" />
+          </svg>
+        </div>
+        <div id="ilot" class="decor" aria-hidden="true"></div>
+        <div id="accueil" class="decor" aria-hidden="true"></div>
+      </div>
+    </main>
+    <script>
+      (function () {
+        var telephone = document.getElementById('telephone');
+        var ecran = document.getElementById('ecran');
+        var mobile = window.matchMedia('(max-width: 600px), (pointer: coarse) and (max-height: 600px)').matches;
+        if (mobile) document.documentElement.classList.add('mobile');
+
+        function ajuster() {
+          var echelle = Math.min(1, (window.innerWidth - 24) / 414, (window.innerHeight - 24) / 868);
+          telephone.style.transform = 'translate(-50%, -50%) scale(' + echelle + ')';
+        }
+        ajuster();
+        window.addEventListener('resize', ajuster);
+
+        // Retour de Google (/auth-callback) ou lien vers un écran : transmis à l'app, puis retiré de l'adresse.
+        var chemin = window.location.pathname === '/auth-callback' ? '/' : window.location.pathname.replace(/^\/app(?=\/|$)/, '').replace(/^\/*/, '/');
+        var cible = '/app' + chemin + window.location.search + window.location.hash;
+        window.history.replaceState(null, '', '/');
+
+        window.addEventListener('message', function (event) {
+          if (event.origin !== window.location.origin || !event.data || event.data.type !== 'luzzy:barre-etat') return;
+          telephone.classList.toggle('sombre', event.data.style !== 'light');
+        });
+
+        var app = document.createElement('iframe');
+        app.name = mobile ? 'mobile' : 'cadre-telephone';
+        app.title = 'LUZZY AI';
+        app.allow = 'autoplay; camera; microphone; geolocation; fullscreen; clipboard-write';
+        app.src = cible;
+        ecran.insertBefore(app, ecran.firstChild);
+      })();
+    </script>
+  </body>
+</html>

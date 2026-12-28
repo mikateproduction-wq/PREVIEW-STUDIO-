@@ -1,0 +1,128 @@
+/** Test de l'alpha publiée : build avec des variables fictives, puis parcours d'un testeur. npm run test:alpha */
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { chromium } = require('playwright');
+
+const ROOT = path.join(__dirname, '..');
+const DIST = path.join(ROOT, 'dist');
+const PORT = 4318;
+const ORIGIN = `http://localhost:${PORT}`;
+const SUPABASE = 'https://alpha-test.supabase.co';
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const jwt = (payload) => `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode(payload)}.signature`;
+const USER = '11111111-1111-4111-8111-111111111111';
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.png': 'image/png', '.jpg': 'image/jpeg', '.mp4': 'video/mp4', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+
+let failed = 0;
+let passed = 0;
+function check(ok, name, detail = '') {
+  if (ok) passed += 1;
+  else failed += 1;
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${!ok && detail ? ` :: ${detail}` : ''}`);
+}
+
+function build(url, key) {
+  const env = { ...process.env, EXPO_PUBLIC_SUPABASE_URL: url, EXPO_PUBLIC_SUPABASE_ANON_KEY: key };
+  return spawnSync(process.execPath, [path.join(ROOT, 'scripts/construire-alpha.mjs')], { env, encoding: 'utf8' });
+}
+
+/** Mêmes règles que vercel.json : fichier s'il existe, sinon page de l'app ou page d'accueil. */
+function serve() {
+  const server = http.createServer((request, response) => {
+    const pathname = decodeURIComponent(new URL(request.url, ORIGIN).pathname);
+    let file = path.join(DIST, pathname);
+    if (!file.startsWith(DIST) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      file = path.join(DIST, /^\/app(\/|$)/.test(pathname) ? 'app/index.html' : 'index.html');
+    }
+    response.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' });
+    fs.createReadStream(file).pipe(response);
+  });
+  return new Promise((resolve) => server.listen(PORT, () => resolve(server)));
+}
+
+async function mockSupabase(context, calls) {
+  await context.route(`${SUPABASE}/**`, (route) => {
+    const url = new URL(route.request().url());
+    calls.push({ path: url.pathname, redirect: url.searchParams.get('redirect_to') });
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
+    if (url.pathname === '/auth/v1/authorize') {
+      const token = jwt({ sub: USER, email: 'test@example.com', exp: 2000000000, role: 'authenticated' });
+      return route.fulfill({ status: 302, headers: { location: `${url.searchParams.get('redirect_to')}#access_token=${token}&refresh_token=jeton-de-test&expires_in=3600&token_type=bearer` } });
+    }
+    const body = url.pathname === '/auth/v1/user' ? { id: USER } : url.pathname.endsWith('/profiles') ? [{ id: USER, first_name: 'Test', last_name: 'Alpha', username: 'test', country: 'KE' }] : [];
+    return route.fulfill({ status: 200, headers, contentType: 'application/json', body: JSON.stringify(body) });
+  });
+}
+
+async function main() {
+  check(build(SUPABASE, jwt({ role: 'service_role' })).status !== 0, 'build : clé service_role refusée');
+  check(build('', jwt({ role: 'anon' })).status !== 0, 'build : variable absente refusée');
+  const result = build(SUPABASE, jwt({ role: 'anon' }));
+  check(result.status === 0, 'build : variables publiques acceptées', result.stderr);
+
+  const server = await serve();
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
+  const browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
+  const shots = process.env.ALPHA_CAPTURES;
+  try {
+    const calls = [];
+    const context = await browser.newContext({ viewport: { width: 1360, height: 900 } });
+    await mockSupabase(context, calls);
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const app = page.frameLocator('iframe[title="LUZZY AI"]');
+    await page.goto(ORIGIN);
+    await app.getByText(/Google/).first().waitFor({ timeout: 60000 });
+    check(true, 'ordinateur : écran de connexion affiché');
+    const visible = (await page.locator('body').innerText()).replace(/\s+/g, ' ').trim();
+    check(visible === '9:41', "ordinateur : rien d'autre que le téléphone", visible.slice(0, 120));
+    if (shots) await page.screenshot({ path: path.join(shots, 'alpha-1.png') });
+
+    await app.getByText(/Google/).first().click();
+    await app.getByText('Test').first().waitFor({ timeout: 40000 });
+    check(true, 'connexion : accueil personnalisé après Google');
+    const authorize = calls.find((call) => call.path === '/auth/v1/authorize');
+    check(authorize?.redirect === `${ORIGIN}/auth-callback`, 'connexion : adresse de retour', authorize?.redirect);
+    check(!/access_token/.test(page.url()) && !page.frames().some((frame) => /access_token/.test(frame.url())), "connexion : jetons retirés de l'adresse");
+    if (shots) await page.screenshot({ path: path.join(shots, 'alpha-2.png') });
+
+    await app.getByRole('tab', { name: /Exerci/i }).first().click();
+    await app.getByText(/Marche Rapide|Brisk|Walk/i).first().click({ timeout: 15000 });
+    const viewer = app.locator('iframe').first();
+    await viewer.waitFor({ timeout: 20000 });
+    await viewer.scrollIntoViewIfNeeded();
+    const hint = await app.getByText(/3D/).last().waitFor({ timeout: 30000 }).then(() => true, () => false);
+    check(hint, 'exercice : animation 3D prête');
+    await page.waitForTimeout(1500);
+    if (shots) await page.screenshot({ path: path.join(shots, 'alpha-3.png') });
+    check(errors.length === 0, 'aucune erreur de page', errors.slice(0, 3).join(' | '));
+    await context.close();
+
+    const phone = await browser.newContext({ viewport: { width: 393, height: 800 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await mockSupabase(phone, []);
+    const mobile = await phone.newPage();
+    await mobile.goto(ORIGIN);
+    await mobile.frameLocator('iframe[title="LUZZY AI"]').getByText(/Google/).first().waitFor({ timeout: 60000 });
+    const box = await mobile.locator('iframe').first().boundingBox();
+    check(box.x === 0 && box.y === 0 && box.width === 393 && box.height === 800, 'mobile : plein écran', JSON.stringify(box));
+    check((await mobile.locator('body').innerText()).trim() === '', 'mobile : aucun cadre ni barre');
+    if (shots) await mobile.screenshot({ path: path.join(shots, 'alpha-4.png') });
+    await phone.close();
+  } catch (error) {
+    check(false, 'parcours interrompu', error.message.split('\n')[0]);
+    if (shots) for (const context of browser.contexts()) for (const page of context.pages()) await page.screenshot({ path: path.join(shots, 'alpha-echec.png') });
+  } finally {
+    await browser.close();
+    server.close();
+  }
+  console.log(`\nBilan : ${passed} PASS / ${failed} FAIL`);
+  process.exitCode = failed > 0 ? 1 : 0;
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
