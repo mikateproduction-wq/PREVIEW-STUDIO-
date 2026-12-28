@@ -46,10 +46,11 @@ async function waitForServer() {
   throw new Error('Le serveur vite preview ne répond pas.');
 }
 
-async function openProject(browser, name, firstText, { blockTailwind = false } = {}) {
+async function openProject(browser, name, firstText, { blockTailwind = false, setup = null } = {}) {
   const context = await browser.newContext({ viewport: { width: 1360, height: 900 } });
   if (process.env.APERCU_NPM_LOCAL) await require('./npm-local.cjs')(context);
   if (blockTailwind) await context.route('https://cdn.tailwindcss.com/**', (route) => route.abort());
+  if (setup) await setup(context);
   const page = await context.newPage();
   const logs = [];
   page.on('console', (message) => logs.push(message.text()));
@@ -157,6 +158,27 @@ const CASES = {
     }
     check(color === 'rgb(255, 0, 0)', 'tw : @apply et tailwind.config', color);
     check(!(await app.logged('pas pu être chargé', 12000)), 'tw : pas de fausse alerte');
+    return app;
+  },
+  oauth: async (browser) => {
+    const app = await openProject(browser, 'oauth', 'ECRAN-CONNEXION', {
+      setup: (context) =>
+        context.route('https://test.supabase.co/auth/v1/authorize**', (route) => {
+          const target = new URL(route.request().url()).searchParams.get('redirect_to');
+          return route.fulfill({ status: 302, headers: { location: `${target}#access_token=jeton-test` } });
+        }),
+    });
+    check(await app.shows('ASSET 3 octets'), 'oauth : fichier 3D .bin embarqué');
+    const insets = await app.frame.locator('body').evaluate(() => [window.innerWidth, window.innerHeight].join('x'));
+    check(insets === '390x844', 'cadre : plein écran 390x844', insets);
+    await app.frame.getByText('COMPTER').click();
+    await app.page.getByRole('button', { name: /Afficher ou masquer/i }).click();
+    await app.page.waitForTimeout(2500);
+    check(await app.shows('TOTAL 1'), "studio : un clic dans la barre ne relance pas l'app");
+    await app.frame.getByText('GOOGLE').click();
+    check(await app.shows('CONNECTE jeton-test'), 'oauth : retour de connexion dans la route de rappel');
+    await app.page.waitForTimeout(2500);
+    check(await app.shows('CONNECTE jeton-test'), 'oauth : session conservée');
     return app;
   },
   'tw bloqué': async (browser) => {

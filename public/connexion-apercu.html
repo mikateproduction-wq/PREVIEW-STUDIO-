@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex" />
+    <title>Connexion à l'aperçu</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #09090b; color: #f4f4f5; font: 16px system-ui, sans-serif; text-align: center; padding: 24px; box-sizing: border-box; }
+    </style>
+  </head>
+  <body>
+    <p id="message">Retour à l'aperçu…</p>
+    <script>
+      (function () {
+        var search = window.location.search;
+        var hash = window.location.hash;
+        // Les jetons ne restent ni dans l'adresse ni dans l'historique.
+        window.history.replaceState(null, '', window.location.pathname);
+        var message = document.getElementById('message');
+        if (!search && !hash) {
+          message.textContent = 'Aucune connexion en cours. Vous pouvez fermer cette fenêtre.';
+          return;
+        }
+        // BroadcastChannel ne porte que sur cette origine : seul le studio reçoit le résultat.
+        var channel = new BroadcastChannel('preview-studio-auth');
+        channel.postMessage({ search: search, hash: hash });
+        channel.close();
+        message.textContent = 'Connexion transmise à l\'aperçu. Vous pouvez fermer cette fenêtre.';
+        setTimeout(function () { window.close(); }, 300);
+      })();
+    </script>
+  </body>
+</html>

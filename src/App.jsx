@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   SandpackProvider,
@@ -49,13 +49,17 @@ const IGNORED_SEGMENTS = new Set([
 const IGNORED_FILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|eas\.json|metro\.config\.js|babel\.config\.js|\.babelrc|tsconfig[^/]*\.json|vite\.config\.[cm]?[jt]s|next\.config\.[cm]?[jt]s|postcss\.config\.[cm]?js|index\.html|\.env[^/]*|\.gitignore|README\.md)$/i;
 
 const TEXT_FILE_PATTERN = /\.(jsx?|tsx?|mjs|cjs|json|css|html|md|txt)$/i;
-// Assets binaires du projet : images et polices, transmises en Data URL.
-const BINARY_ASSET_PATTERN = /\.(png|jpe?g|webp|gif|svg|ttf|otf|woff2?)$/i;
+// Assets du projet transmis en Data URL : images, polices, médias, modèles 3D et pages HTML embarquées (lecteurs WebView).
+const BINARY_ASSET_PATTERN = /\.(png|jpe?g|webp|gif|svg|ttf|otf|woff2?|mp4|webm|m4a|mp3|wav|bin|glb|gltf|fbx|obj|hdr|ktx2)$|(^|\/)assets\/.*\.html$/i;
 const FONT_FILE_PATTERN = /\.(ttf|otf|woff2?)$/i;
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const MAX_FONT_BYTES = 4 * 1024 * 1024;
-const MAX_ASSETS = 120;
-const TOTAL_ASSET_BYTES = 12 * 1024 * 1024;
+const MODEL_FILE_PATTERN = /\.(bin|glb|gltf|fbx|obj|hdr|ktx2)$/i;
+const MAX_MODEL_BYTES = 8 * 1024 * 1024;
+const MEDIA_FILE_PATTERN = /\.(mp4|webm|m4a|mp3|wav)$/i;
+const MAX_MEDIA_BYTES = 3 * 1024 * 1024;
+const MAX_ASSETS = 400;
+const TOTAL_ASSET_BYTES = 24 * 1024 * 1024;
 
 const ENTRY_CANDIDATES = [
   'src/App.tsx', 'src/App.jsx', 'src/App.ts', 'src/App.js',
@@ -260,6 +264,7 @@ const EXPO_ROUTER_MOCK_FILE = '__expo_router.js';
 // Mock léger d'expo-router : évite les erreurs de compilation Sandpack sur les écrans Expo Router.
 // La navigation est simulée (aucune route réelle), ce qui suffit pour prévisualiser l'interface.
 const EXPO_ROUTER_MOCK = `import React from 'react';
+import { BelowHeader, EdgeSpacer } from './__safe_area.js';
 
 /*
  * Navigation simulée d'expo-router : historique, onglets, paramètres dynamiques et en-têtes.
@@ -476,6 +481,28 @@ function goBack() {
     index -= 1;
     emit();
   }
+}
+
+/* Retour de connexion : le studio renvoie l'adresse de rappel, le routeur ouvre la route correspondante. */
+globalThis.__previewRouterReplace = function (path) {
+  navigate(path || table.initial, 'replace');
+};
+
+/* Thèmes de navigation, réexportés par expo-router depuis React Navigation. */
+var THEME_FONTS = {
+  regular: { fontFamily: 'system-ui', fontWeight: '400' }, medium: { fontFamily: 'system-ui', fontWeight: '500' },
+  bold: { fontFamily: 'system-ui', fontWeight: '600' }, heavy: { fontFamily: 'system-ui', fontWeight: '700' },
+};
+export const DefaultTheme = { dark: false, colors: { primary: 'rgb(0, 122, 255)', background: 'rgb(242, 242, 242)', card: 'rgb(255, 255, 255)', text: 'rgb(28, 28, 30)', border: 'rgb(216, 216, 216)', notification: 'rgb(255, 59, 48)' }, fonts: THEME_FONTS };
+export const DarkTheme = { dark: true, colors: { primary: 'rgb(10, 132, 255)', background: 'rgb(1, 1, 1)', card: 'rgb(18, 18, 18)', text: 'rgb(229, 229, 231)', border: 'rgb(39, 39, 41)', notification: 'rgb(255, 69, 58)' }, fonts: THEME_FONTS };
+var ThemeContext = React.createContext(DefaultTheme);
+
+export function ThemeProvider(props) {
+  return React.createElement(ThemeContext.Provider, { value: props.value || DefaultTheme }, props.children);
+}
+
+export function useTheme() {
+  return React.useContext(ThemeContext);
 }
 
 export function configurePreviewRouter(config) {
@@ -762,6 +789,15 @@ function renderIcon(options, focused, color) {
 }
 
 function Header(props) {
+  return React.createElement(
+    'div',
+    { style: { background: HEADER_STYLE.background, flexShrink: 0 } },
+    React.createElement(EdgeSpacer, { edge: 'top' }),
+    React.createElement(HeaderBar, props),
+  );
+}
+
+function HeaderBar(props) {
   var canBack = router.canGoBack();
   return React.createElement(
     'div',
@@ -821,7 +857,7 @@ function FramedScreen(props) {
     React.createElement(
       'div',
       { style: { position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' } },
-      props.children,
+      React.createElement(BelowHeader, null, props.children),
     ),
   );
 }
@@ -944,15 +980,16 @@ function TabsRoot(props) {
     ),
     showBar
       ? React.createElement(
-          'nav',
+          'div',
+          { style: { flexShrink: 0, backgroundColor: barStyle.backgroundColor || '#ffffff', borderTop: '1px solid ' + (barStyle.borderTopColor || 'rgba(0,0,0,0.12)') } },
+          React.createElement('nav',
           {
             role: 'tablist',
             style: {
               display: 'flex',
-              flexShrink: 0,
+              boxSizing: 'border-box',
               alignItems: 'stretch',
-              backgroundColor: barStyle.backgroundColor || '#ffffff',
-              borderTop: '1px solid ' + (barStyle.borderTopColor || 'rgba(0,0,0,0.12)'),
+              paddingBottom: typeof barStyle.paddingBottom === 'number' ? barStyle.paddingBottom : 0,
               height: typeof barStyle.height === 'number' ? barStyle.height : 56,
             },
           },
@@ -1007,6 +1044,8 @@ function TabsRoot(props) {
                   ),
             );
           }),
+          ),
+          typeof barStyle.height === 'number' || typeof barStyle.paddingBottom === 'number' ? null : React.createElement(EdgeSpacer, { edge: 'bottom' }),
         )
       : null,
   );
@@ -1156,7 +1195,8 @@ function renderRoute(route) {
   return outlet;
 }
 
-var ROOT_LAYOUT_TIMEOUT_MS = 20000;
+/* Une intro vidéo peut durer avant que le navigateur ne s affiche. */
+var ROOT_LAYOUT_TIMEOUT_MS = 40000;
 
 class RootLayoutBoundary extends React.Component {
   constructor(props) {
@@ -1378,27 +1418,103 @@ function buildLucideModule(names) {
 const SAFE_AREA_MOCK = `import React from 'react';
 import { View } from 'react-native-web';
 
-const insets = { top: 0, bottom: 0, left: 0, right: 0 };
-const frame = { x: 0, y: 0, width: 390, height: 844 };
+/* L'app occupe tout l'écran du téléphone ou de la tablette : l'encoche et la barre d'accueil la recouvrent. */
+function deviceInsets() {
+  var width = window.innerWidth;
+  var height = window.innerHeight;
+  if (width === 390 && height === 844) return { top: 47, bottom: 34, left: 0, right: 0 };
+  if (width === 820 && height === 1180) return { top: 24, bottom: 20, left: 0, right: 0 };
+  return { top: 0, bottom: 0, left: 0, right: 0 };
+}
 
-export const SafeAreaInsetsContext = React.createContext(insets);
-export const SafeAreaFrameContext = React.createContext(frame);
-export const initialWindowMetrics = { insets: insets, frame: frame };
+function deviceFrame() {
+  return { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
+}
+
+export const SafeAreaInsetsContext = React.createContext(null);
+export const SafeAreaFrameContext = React.createContext(null);
+export const initialWindowMetrics = { insets: deviceInsets(), frame: deviceFrame() };
+
+function useWindowSize() {
+  var update = React.useReducer(function (n) { return n + 1; }, 0)[1];
+  React.useEffect(function () {
+    window.addEventListener('resize', update);
+    return function () { window.removeEventListener('resize', update); };
+  }, []);
+}
+
+/* Part de chaque marge réellement recouverte par le système, selon la position de l'élément. */
+function useMeasuredInsets() {
+  useWindowSize();
+  var ref = React.useRef(null);
+  var state = React.useState({ top: 0, bottom: 0 });
+  var value = state[0];
+  var setValue = state[1];
+  React.useLayoutEffect(function () {
+    var node = ref.current;
+    if (!node || !node.getBoundingClientRect) return undefined;
+    function measure() {
+      var rect = node.getBoundingClientRect();
+      if (rect.width === 0) return;
+      var insets = deviceInsets();
+      var top = Math.min(insets.top, Math.max(0, Math.round(insets.top - rect.top)));
+      var bottom = Math.min(insets.bottom, Math.max(0, Math.round(insets.bottom - (window.innerHeight - rect.bottom))));
+      setValue(function (old) { return old.top === top && old.bottom === bottom ? old : { top: top, bottom: bottom }; });
+    }
+    measure();
+    var observer = new ResizeObserver(measure);
+    observer.observe(node);
+    window.addEventListener('resize', measure);
+    return function () {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+  return [ref, value];
+}
 
 export function SafeAreaProvider(props) {
   return React.createElement(React.Fragment, null, props.children);
 }
 
 export function SafeAreaView(props) {
-  return React.createElement(View, props, props.children);
+  var measured = useMeasuredInsets();
+  var edges = props.edges;
+  function has(edge) {
+    if (!edges) return true;
+    return Array.isArray(edges) ? edges.indexOf(edge) >= 0 : Boolean(edges[edge]) && edges[edge] !== 'off';
+  }
+  var rest = Object.assign({}, props);
+  delete rest.edges;
+  delete rest.mode;
+  var inner = { };
+  if (has('top') && measured[1].top) inner.borderTopWidth = measured[1].top;
+  if (has('bottom') && measured[1].bottom) inner.borderBottomWidth = measured[1].bottom;
+  inner.borderTopColor = 'transparent';
+  inner.borderBottomColor = 'transparent';
+  return React.createElement(View, Object.assign({}, rest, { ref: measured[0], style: [props.style, inner] }), props.children);
+}
+
+/* Espace réservé à l'encoche (edge top) ou à la barre d'accueil (edge bottom), nul si l'élément n'y touche pas. */
+export function EdgeSpacer(props) {
+  var measured = useMeasuredInsets();
+  return React.createElement('div', { ref: measured[0], 'aria-hidden': true, style: { height: measured[1][props.edge], flexShrink: 0 } });
 }
 
 export function useSafeAreaInsets() {
-  return insets;
+  useWindowSize();
+  return React.useContext(SafeAreaInsetsContext) || deviceInsets();
+}
+
+/* Sous un en-tête, la marge haute est déjà prise en compte par celui-ci. */
+export function BelowHeader(props) {
+  var insets = useSafeAreaInsets();
+  return React.createElement(SafeAreaInsetsContext.Provider, { value: Object.assign({}, insets, { top: 0 }) }, props.children);
 }
 
 export function useSafeAreaFrame() {
-  return frame;
+  useWindowSize();
+  return deviceFrame();
 }
 
 export default SafeAreaProvider;
@@ -1422,9 +1538,38 @@ export function LinearGradient(props) {
 export default LinearGradient;
 `;
 
-const STATUS_BAR_MOCK = `export function StatusBar() {
+const STATUS_BAR_MOCK = `import React from 'react';
+
+/* Comme sur un téléphone, la dernière barre d'état montée décide de la couleur affichée. */
+var stack = [];
+var forced = null;
+
+function publish() {
+  var style = forced || (stack.length ? stack[stack.length - 1].style : 'auto');
+  if (window.parent !== window) window.parent.postMessage({ type: 'preview-studio:status-bar', style: String(style || 'auto') }, '*');
+}
+
+export function StatusBar(props) {
+  React.useEffect(function () {
+    var entry = { style: props.style };
+    stack.push(entry);
+    publish();
+    return function () {
+      stack = stack.filter(function (item) { return item !== entry; });
+      publish();
+    };
+  }, [props.style]);
   return null;
 }
+
+export function setStatusBarStyle(style) {
+  forced = style;
+  publish();
+}
+export function setStatusBarHidden() {}
+export function setStatusBarBackgroundColor() {}
+export function setStatusBarTranslucent() {}
+export function setStatusBarNetworkActivityIndicatorVisible() {}
 
 export default StatusBar;
 `;
@@ -2009,7 +2154,34 @@ export function useURL() {
   return null;
 }
 
-export default { openURL, canOpenURL, openSettings, createURL, useURL };
+export function useLinkingURL() {
+  return null;
+}
+
+export function getInitialURL() {
+  return Promise.resolve(null);
+}
+
+export function getLinkingURL() {
+  return null;
+}
+
+export function addEventListener() {
+  return { remove: function () {} };
+}
+
+export function parse(url) {
+  try {
+    var parsed = new URL(String(url));
+    var query = {};
+    parsed.searchParams.forEach(function (value, key) { query[key] = value; });
+    return { scheme: parsed.protocol.replace(':', ''), hostname: parsed.hostname, path: parsed.pathname.replace(/^[/]+/, '') || null, queryParams: query };
+  } catch (error) {
+    return { scheme: null, hostname: null, path: String(url), queryParams: {} };
+  }
+}
+
+export default { openURL, canOpenURL, openSettings, createURL, useURL, useLinkingURL, getInitialURL, getLinkingURL, addEventListener, parse };
 `;
 
 const EXPO_CLIPBOARD_MOCK = `export function setStringAsync(text) {
@@ -2050,9 +2222,20 @@ export function openBrowserAsync(url) {
   return Promise.resolve({ type: WebBrowserResultType.OPENED });
 }
 
-export function openAuthSessionAsync() {
-  return Promise.resolve({ type: WebBrowserResultType.CANCEL });
+export function openAuthSessionAsync(url, redirectUrl) {
+  if (!globalThis.__previewIsAuthorize(url)) return Promise.resolve({ type: WebBrowserResultType.CANCEL });
+  return globalThis.__previewOAuth(url).then(function (result) {
+    if (!result) return { type: WebBrowserResultType.CANCEL };
+    return { type: 'success', url: String(redirectUrl || '') + result.search + result.hash };
+  });
 }
+
+export function maybeCompleteAuthSession() {
+  return { type: 'failed', message: 'preview' };
+}
+
+export function warmUpAsync() { return Promise.resolve({}); }
+export function coolDownAsync() { return Promise.resolve({}); }
 
 export function dismissBrowser() {
   return Promise.resolve({ type: WebBrowserResultType.DISMISS });
@@ -2135,6 +2318,7 @@ export default ChartPlaceholder;
 
 /** Mock React Navigation (@react-navigation/*) : navigateurs Stack, Tabs et Drawer simplifiés, sans expo-router. */
 const REACT_NAVIGATION_MOCK = `import React from 'react';
+import { EdgeSpacer } from './__safe_area.js';
 
 var NavContext = React.createContext(null);
 var RouteContext = React.createContext(null);
@@ -2477,6 +2661,7 @@ function createNavigatorKind(kind) {
       });
 
     var children = [];
+    if (headerShown) children.push(React.createElement('div', { key: 'top', style: { background: DefaultTheme.colors.card, flexShrink: 0 } }, React.createElement(EdgeSpacer, { edge: 'top' })));
     children.push(headerNodes[0] || null);
     children.push(React.createElement('div', { key: 'content', style: { position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' } }, panes));
 
@@ -2504,6 +2689,7 @@ function createNavigatorKind(kind) {
         role: 'tablist',
         style: { display: 'flex', flexShrink: 0, borderTop: '1px solid ' + DefaultTheme.colors.border, background: DefaultTheme.colors.card },
       }, items));
+      children.push(React.createElement('div', { key: 'bottom', style: { background: DefaultTheme.colors.card, flexShrink: 0 } }, React.createElement(EdgeSpacer, { edge: 'bottom' })));
     }
 
     return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } }, children.filter(Boolean));
@@ -2611,6 +2797,8 @@ function isPlayable(uri) {
  * Une vidéo locale, absente de l'aperçu, est simulée : prête puis terminée au bout d'une seconde,
  * pour que les écrans qui attendent la fin d'une intro continuent leur parcours.
  */
+var played = new Set();
+
 class PreviewVideoPlayer {
   constructor(source) {
     this.listeners = {};
@@ -2663,6 +2851,7 @@ class PreviewVideoPlayer {
     this.timers.push(setTimeout(function () {
       self.duration = 1;
       self.setStatus('readyToPlay');
+      self.emit('timeUpdate', { currentTime: 0.1, bufferedPosition: 1 });
     }, 200));
     this.timers.push(setTimeout(function () {
       self.currentTime = self.duration;
@@ -2692,7 +2881,8 @@ class PreviewVideoPlayer {
   }
   play() {
     this.setPlaying(true);
-    if (!isPlayable(sourceUri(this.source))) this.simulate();
+    var uri = sourceUri(this.source);
+    if (!isPlayable(uri) || (played.has(uri) && !this.element)) this.simulate();
     else if (this.element) this.startElement();
   }
   pause() {
@@ -2761,7 +2951,8 @@ export const VideoView = React.forwardRef(function VideoView(props, ref) {
     return function () { player.attach(null); };
   }, [player, uri]);
   var style = Object.assign({ display: 'block', backgroundColor: '#000000' }, flatten(props.style));
-  if (!isPlayable(uri)) return React.createElement('div', { style: style, 'aria-label': 'Vidéo non disponible dans l aperçu' });
+  var seen = React.useState(function () { return uri.indexOf('data:') === 0 && played.has(uri); })[0];
+  if (!isPlayable(uri) || seen) return React.createElement('div', { style: style, 'aria-label': 'Vidéo non disponible dans l aperçu' });
   return React.createElement('video', {
     ref: elementRef,
     src: uri,
@@ -2772,9 +2963,14 @@ export const VideoView = React.forwardRef(function VideoView(props, ref) {
       player.duration = event.currentTarget.duration || 0;
       player.setStatus('readyToPlay');
     },
-    onTimeUpdate: function (event) { player.currentTime = event.currentTarget.currentTime; },
-    onError: function () { player.setStatus('error', { message: 'Vidéo illisible' }); },
+    onLoadedData: function () { if (props.onFirstFrameRender) props.onFirstFrameRender(); },
+    onTimeUpdate: function (event) {
+      player.currentTime = event.currentTarget.currentTime;
+      player.emit('timeUpdate', { currentTime: player.currentTime, bufferedPosition: player.duration });
+    },
+    onError: function () { played.add(uri); player.setStatus('error', { message: 'Vidéo illisible' }); },
     onEnded: function () {
+      played.add(uri);
       player.setPlaying(false);
       player.emit('playToEnd');
     },
@@ -2980,6 +3176,283 @@ export function enableLegacyWebImplementation() {}
 export default Swipeable;
 `;
 
+/** Mock expo-network : état réseau réel du navigateur. Sans lui, les apps se croiraient hors ligne. */
+const EXPO_NETWORK_MOCK = `import React from 'react';
+
+export const NetworkStateType = { NONE: 'NONE', UNKNOWN: 'UNKNOWN', CELLULAR: 'CELLULAR', WIFI: 'WIFI', ETHERNET: 'ETHERNET', OTHER: 'OTHER' };
+
+function current() {
+  var online = navigator.onLine !== false;
+  return { type: online ? NetworkStateType.WIFI : NetworkStateType.NONE, isConnected: online, isInternetReachable: online };
+}
+
+export function getNetworkStateAsync() { return Promise.resolve(current()); }
+export function getIpAddressAsync() { return Promise.resolve('0.0.0.0'); }
+export function isAirplaneModeEnabledAsync() { return Promise.resolve(false); }
+
+export function addNetworkStateListener(listener) {
+  function notify() { listener(current()); }
+  window.addEventListener('online', notify);
+  window.addEventListener('offline', notify);
+  return {
+    remove: function () {
+      window.removeEventListener('online', notify);
+      window.removeEventListener('offline', notify);
+    },
+  };
+}
+
+export function useNetworkState() {
+  var state = React.useState(current);
+  React.useEffect(function () {
+    var subscription = addNetworkStateListener(state[1]);
+    return function () { subscription.remove(); };
+  }, []);
+  return state[0];
+}
+
+export default { NetworkStateType, getNetworkStateAsync, addNetworkStateListener, useNetworkState };
+`;
+
+/** Mock expo-crypto : s'appuie sur l'API Web Crypto du navigateur. */
+const EXPO_CRYPTO_MOCK = `export const CryptoDigestAlgorithm = { SHA1: 'SHA-1', SHA256: 'SHA-256', SHA384: 'SHA-384', SHA512: 'SHA-512' };
+export const CryptoEncoding = { HEX: 'hex', BASE64: 'base64' };
+
+export function getRandomValues(array) { return window.crypto.getRandomValues(array); }
+export function getRandomBytes(count) { return window.crypto.getRandomValues(new Uint8Array(count)); }
+export function getRandomBytesAsync(count) { return Promise.resolve(getRandomBytes(count)); }
+export function randomUUID() { return window.crypto.randomUUID(); }
+export function digest(algorithm, data) { return window.crypto.subtle.digest(algorithm, data); }
+
+export function digestStringAsync(algorithm, text, options) {
+  return digest(algorithm, new TextEncoder().encode(text)).then(function (buffer) {
+    var bytes = Array.from(new Uint8Array(buffer));
+    if (options && options.encoding === 'base64') return btoa(String.fromCharCode.apply(null, bytes));
+    return bytes.map(function (byte) { return ('0' + byte.toString(16)).slice(-2); }).join('');
+  });
+}
+
+export default { CryptoDigestAlgorithm, CryptoEncoding, getRandomValues, getRandomBytes, getRandomBytesAsync, randomUUID, digest, digestStringAsync };
+`;
+
+/** Mock expo-sensors : capteurs absents, annoncés comme tels. */
+const EXPO_SENSORS_MOCK = `function sensor() {
+  return {
+    isAvailableAsync: function () { return Promise.resolve(false); },
+    getPermissionsAsync: function () { return Promise.resolve({ status: 'undetermined', granted: false, canAskAgain: false, expires: 'never' }); },
+    requestPermissionsAsync: function () { return Promise.resolve({ status: 'denied', granted: false, canAskAgain: false, expires: 'never' }); },
+    addListener: function () { return { remove: function () {} }; },
+    removeAllListeners: function () {},
+    setUpdateInterval: function () {},
+    watchStepCount: function () { return { remove: function () {} }; },
+    getStepCountAsync: function () { return Promise.resolve({ steps: 0 }); },
+  };
+}
+
+export const Pedometer = sensor();
+export const Accelerometer = sensor();
+export const Gyroscope = sensor();
+export const Magnetometer = sensor();
+export const Barometer = sensor();
+export const DeviceMotion = sensor();
+export const LightSensor = sensor();
+
+export default { Pedometer, Accelerometer, Gyroscope, Magnetometer, Barometer, DeviceMotion, LightSensor };
+`;
+
+/** Mock expo-image-picker : sélecteur de fichiers du navigateur. */
+const EXPO_IMAGE_PICKER_MOCK = `var GRANTED = { status: 'granted', granted: true, canAskAgain: true, expires: 'never', accessPrivileges: 'all' };
+
+export const MediaTypeOptions = { All: 'All', Images: 'Images', Videos: 'Videos' };
+export const CameraType = { back: 'back', front: 'front' };
+export const PermissionStatus = { GRANTED: 'granted', DENIED: 'denied', UNDETERMINED: 'undetermined' };
+
+export function requestCameraPermissionsAsync() { return Promise.resolve(GRANTED); }
+export function getCameraPermissionsAsync() { return Promise.resolve(GRANTED); }
+export function requestMediaLibraryPermissionsAsync() { return Promise.resolve(GRANTED); }
+export function getMediaLibraryPermissionsAsync() { return Promise.resolve(GRANTED); }
+
+export function launchImageLibraryAsync(options) {
+  return new Promise(function (resolve) {
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.addEventListener('cancel', function () { resolve({ canceled: true, assets: null }); });
+    input.addEventListener('change', function () {
+      var file = input.files && input.files[0];
+      if (!file) { resolve({ canceled: true, assets: null }); return; }
+      var reader = new FileReader();
+      reader.onerror = function () { resolve({ canceled: true, assets: null }); };
+      reader.onload = function () {
+        var uri = String(reader.result);
+        var image = new Image();
+        function finish() {
+          resolve({
+            canceled: false,
+            assets: [{
+              uri: uri, width: image.naturalWidth, height: image.naturalHeight, type: 'image', fileName: file.name, fileSize: file.size,
+              mimeType: file.type, base64: options && options.base64 ? uri.slice(uri.indexOf(',') + 1) : undefined,
+            }],
+          });
+        }
+        image.onload = finish;
+        image.onerror = finish;
+        image.src = uri;
+      };
+      reader.readAsDataURL(file);
+    });
+    input.click();
+  });
+}
+
+export function launchCameraAsync(options) { return launchImageLibraryAsync(options); }
+
+export default { MediaTypeOptions, launchImageLibraryAsync, launchCameraAsync };
+`;
+
+/** Mock expo-asset : les fichiers embarqués sont des Data URL, lisibles directement. */
+const EXPO_ASSET_MOCK = `export class Asset {
+  constructor(source) {
+    var uri = typeof source === 'string' ? source : (source && (source.uri || source.default)) || '';
+    this.uri = uri;
+    this.localUri = uri;
+    this.name = 'asset';
+    this.type = '';
+    this.hash = null;
+    this.width = null;
+    this.height = null;
+    this.downloaded = true;
+  }
+  static fromModule(source) { return new Asset(source); }
+  static fromURI(uri) { return new Asset(uri); }
+  static fromMetadata(meta) { return new Asset(meta && meta.uri); }
+  static loadAsync(sources) {
+    return Promise.resolve([].concat(sources).map(function (source) { return new Asset(source); }));
+  }
+  downloadAsync() { return Promise.resolve(this); }
+}
+
+var resolved = new Map();
+export function useAssets(sources) {
+  var list = [].concat(sources);
+  var key = list.join('|');
+  if (!resolved.has(key)) resolved.set(key, list.map(function (source) { return new Asset(source); }));
+  return [resolved.get(key), undefined];
+}
+
+export default { Asset, useAssets };
+`;
+
+/** Mock expo-file-system : fichiers en mémoire et lecture des assets embarqués. */
+const EXPO_FILE_SYSTEM_MOCK = `var files = new Map();
+
+export const documentDirectory = 'preview:///documents/';
+export const cacheDirectory = 'preview:///cache/';
+export const bundleDirectory = 'preview:///bundle/';
+export const EncodingType = { UTF8: 'utf8', Base64: 'base64' };
+
+export function readAsStringAsync(uri, options) {
+  if (files.has(uri)) return Promise.resolve(files.get(uri));
+  return fetch(uri)
+    .then(function (response) { return response.arrayBuffer(); })
+    .then(function (buffer) {
+      var bytes = new Uint8Array(buffer);
+      if (!options || options.encoding !== 'base64') return new TextDecoder().decode(bytes);
+      var binary = '';
+      for (var i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    });
+}
+
+export function writeAsStringAsync(uri, contents) {
+  files.set(uri, String(contents));
+  return Promise.resolve();
+}
+
+export function deleteAsync(uri) {
+  files.delete(uri);
+  return Promise.resolve();
+}
+
+export function getInfoAsync(uri) {
+  var exists = files.has(uri) || uri.indexOf('data:') === 0;
+  return Promise.resolve({ exists: exists, uri: uri, isDirectory: false, size: exists && files.has(uri) ? files.get(uri).length : 0 });
+}
+
+export function makeDirectoryAsync() { return Promise.resolve(); }
+export function readDirectoryAsync() { return Promise.resolve([]); }
+export function downloadAsync(url) { return Promise.resolve({ uri: url, status: 200, headers: {} }); }
+
+export function copyAsync(options) {
+  return readAsStringAsync(options.from).then(function (contents) { files.set(options.to, contents); });
+}
+
+export function moveAsync(options) {
+  return copyAsync(options).then(function () { files.delete(options.from); });
+}
+
+export default { documentDirectory, cacheDirectory, EncodingType, readAsStringAsync, writeAsStringAsync, deleteAsync, getInfoAsync };
+`;
+
+/** Mock react-native-webview : iframe isolée, avec messages dans les deux sens pour les pages embarquées. */
+const WEBVIEW_MOCK = `import React from 'react';
+import { View } from 'react-native-web';
+
+var nextId = 0;
+var BRIDGE = '(function(){window.ReactNativeWebView={postMessage:function(d){parent.postMessage({__previewWebView:String(d)},"*")}};' +
+  'addEventListener("message",function(e){if(e.source===parent&&e.data&&typeof e.data.__previewInject==="string"){(0,eval)(e.data.__previewInject)}});})();';
+
+export const WebView = React.forwardRef(function WebView(props, ref) {
+  var frame = React.useRef(null);
+  var id = React.useState(function () { nextId += 1; return nextId; })[0];
+  var latest = React.useRef(props);
+  latest.current = props;
+  function inject(code) {
+    if (frame.current && frame.current.contentWindow) frame.current.contentWindow.postMessage({ __previewInject: String(code) }, '*');
+  }
+  React.useImperativeHandle(ref, function () {
+    return {
+      injectJavaScript: inject,
+      postMessage: function (data) { if (frame.current) frame.current.contentWindow.postMessage(data, '*'); },
+      reload: function () { if (frame.current) { var node = frame.current; node.src ? (node.src = node.src) : (node.srcdoc = node.srcdoc); } },
+      goBack: function () {}, goForward: function () {}, stopLoading: function () {}, requestFocus: function () {}, clearCache: function () {},
+    };
+  });
+  React.useEffect(function () {
+    function listener(event) {
+      if (!frame.current || event.source !== frame.current.contentWindow) return;
+      if (event.data && typeof event.data.__previewWebView === 'string' && latest.current.onMessage) {
+        latest.current.onMessage({ nativeEvent: { data: event.data.__previewWebView } });
+      }
+    }
+    window.addEventListener('message', listener);
+    return function () { window.removeEventListener('message', listener); };
+  }, []);
+  var source = props.source || {};
+  var attributes = {
+    ref: frame,
+    title: props.accessibilityLabel || 'WebView ' + id,
+    sandbox: 'allow-scripts allow-forms allow-popups' + (source.html ? '' : ' allow-same-origin'),
+    style: { flex: 1, width: '100%', height: '100%', border: 0, display: 'block' },
+    onLoad: function () {
+      var current = latest.current;
+      if (current.injectedJavaScript) inject(current.injectedJavaScript);
+      if (current.onLoad) current.onLoad({ nativeEvent: {} });
+      if (current.onLoadEnd) current.onLoadEnd({ nativeEvent: {} });
+    },
+  };
+  if (source.html) {
+    var before = props.injectedJavaScriptBeforeContentLoaded || '';
+    attributes.srcDoc = '<script>' + BRIDGE + before + '</scr' + 'ipt>' + source.html;
+  } else {
+    attributes.src = source.uri || 'about:blank';
+  }
+  return React.createElement(View, { style: [{ flex: 1 }, props.style] }, React.createElement('iframe', attributes));
+});
+
+export default WebView;
+`;
+
 const VIRTUAL_MODULES = [
   { pattern: 'expo-router', file: EXPO_ROUTER_MOCK_FILE, build: () => EXPO_ROUTER_MOCK },
   { pattern: '@react-navigation', file: '__react_navigation.js', build: () => REACT_NAVIGATION_MOCK },
@@ -3001,6 +3474,13 @@ const VIRTUAL_MODULES = [
   { pattern: 'expo-video', file: '__expo_video.js', build: () => EXPO_VIDEO_MOCK },
   { pattern: 'expo-audio', file: '__expo_audio.js', build: () => EXPO_AUDIO_MOCK },
   { pattern: 'react-native-gesture-handler', file: '__gesture_handler.js', build: () => GESTURE_HANDLER_MOCK },
+  { pattern: 'expo-network', file: '__network.js', build: () => EXPO_NETWORK_MOCK },
+  { pattern: 'expo-crypto', file: '__crypto.js', build: () => EXPO_CRYPTO_MOCK },
+  { pattern: 'expo-sensors', file: '__sensors.js', build: () => EXPO_SENSORS_MOCK },
+  { pattern: 'expo-image-picker', file: '__image_picker.js', build: () => EXPO_IMAGE_PICKER_MOCK },
+  { pattern: 'expo-asset', file: '__expo_asset.js', build: () => EXPO_ASSET_MOCK },
+  { pattern: 'expo-file-system', file: '__file_system.js', build: () => EXPO_FILE_SYSTEM_MOCK },
+  { pattern: 'react-native-webview', file: '__webview.js', build: () => WEBVIEW_MOCK },
   { pattern: 'expo-font', file: '__expo_font.js', build: () => EXPO_FONT_MOCK },
   { pattern: 'expo-splash-screen', file: '__splash_screen.js', build: () => EXPO_SPLASH_SCREEN_MOCK },
   { pattern: 'expo-linking', file: '__linking.js', build: () => EXPO_LINKING_MOCK },
@@ -3406,6 +3886,14 @@ const MIME_BY_EXTENSION = {
   otf: 'font/otf',
   woff: 'font/woff',
   woff2: 'font/woff2',
+  html: 'text/html',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  glb: 'model/gltf-binary',
+  gltf: 'model/gltf+json',
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -3416,7 +3904,10 @@ const MIME_BY_EXTENSION = {
 
 /** Taille maximale d'un asset binaire : polices jusqu'à 4 Mo, images jusqu'à 1,5 Mo. */
 function maxBinaryBytes(path) {
-  return FONT_FILE_PATTERN.test(path) ? MAX_FONT_BYTES : MAX_IMAGE_BYTES;
+  if (FONT_FILE_PATTERN.test(path)) return MAX_FONT_BYTES;
+  if (MODEL_FILE_PATTERN.test(path)) return MAX_MODEL_BYTES;
+  if (MEDIA_FILE_PATTERN.test(path)) return MAX_MEDIA_BYTES;
+  return MAX_IMAGE_BYTES;
 }
 
 function imageMime(path) {
@@ -3621,7 +4112,7 @@ function rewriteCdnImports(code) {
   return code.replace(CDN_IMPORT_PATTERN, (_, quote, pkg, version, subpath) => `${quote}${pkg}${subpath}${quote}`);
 }
 
-const ASSET_EXTENSIONS = 'png|jpe?g|webp|gif|svg|mp4|mov|webm|m4a|mp3|wav|ttf|otf|woff2?';
+const ASSET_EXTENSIONS = 'png|jpe?g|webp|gif|svg|mp4|mov|webm|m4a|mp3|wav|ttf|otf|woff2?|html|bin|glb|gltf|fbx|obj|hdr|ktx2';
 const ASSET_REQUIRE_PATTERN = new RegExp(`\\brequire\\(\\s*(['"])((?:[@~]\\/|\\.{1,2}\\/)[^'"]+\\.(?:${ASSET_EXTENSIONS}))\\1\\s*\\)`, 'gi');
 const ASSET_IMPORT_PATTERN = new RegExp(`(\\bfrom\\s*|\\bimport\\s+)(['"])((?:[@~]\\/|\\.{1,2}\\/)[^'"]+\\.(?:${ASSET_EXTENSIONS}))\\2`, 'gi');
 
@@ -3724,7 +4215,20 @@ function rewriteSource(code, isExpo, filePath, rawFiles, modules, assetModuleOf,
       return `${quote}${relativeToRoot(filePath, target)}${quote}`;
     },
   );
+  // Redirections vers la connexion : prises en charge par __previewNavigate (fenêtre dédiée).
+  output = output
+    .replace(/(?<![\w$.])(?:window\.|globalThis\.)?location\.assign\(/g, 'globalThis.__previewNavigate(')
+    .replace(/(?<![\w$.])window\.location\.href\s*=(?!=)\s*([^;\n]+);/g, 'globalThis.__previewNavigate($1);');
   if (isExpo) {
+    // SafeAreaView de react-native : remplacé par la version qui connaît l'encoche du cadre.
+    output = output.replace(/import\s*\{([^}]*)\}\s*from\s*(['"])react-native\2/g, (statement, list, quote) => {
+      const names = list.split(',').map((item) => item.trim()).filter(Boolean);
+      const safe = names.filter((name) => /^SafeAreaView\b/.test(name));
+      if (safe.length === 0) return statement;
+      const others = names.filter((name) => !safe.includes(name));
+      const target = `${quote}${relativeToRoot(filePath, '__safe_area.js')}${quote}`;
+      return `import { ${others.join(', ')} } from ${quote}react-native${quote}; import { ${safe.join(', ')} } from ${target}`;
+    });
     output = output.replace(/(['"])react-native\1/g, '$1react-native-web$1');
   }
   // Contextes sans valeur par défaut : un Provider manquant renvoie un objet tolérant au lieu de undefined.
@@ -4150,6 +4654,69 @@ const EXPO_ROOT_STYLE_CODE = `(function () {
 })();
 `;
 
+/*
+ * Connexion OAuth : Google refuse de s'afficher dans une iframe. L'aperçu demande donc au studio d'ouvrir
+ * une fenêtre, puis reçoit les paramètres de retour (?code ou #access_token) comme le ferait une redirection.
+ */
+const OAUTH_SHIM = `
+(function () {
+  var pending = {};
+  var counter = 0;
+  function isAuthorize(url) {
+    return String(url).indexOf('/auth/v1/authorize') > 0;
+  }
+  window.addEventListener('message', function (event) {
+    var data = event.data;
+    if (event.source !== window.parent || !data || data.type !== 'preview-studio:auth-result' || !pending[data.id]) return;
+    var resolve = pending[data.id];
+    delete pending[data.id];
+    resolve(data.cancelled ? null : { search: String(data.search || ''), hash: String(data.hash || '') });
+  });
+  globalThis.__previewOAuth = function (url) {
+    if (window.parent === window) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      counter += 1;
+      pending[counter] = resolve;
+      window.parent.postMessage({ type: 'preview-studio:auth', id: counter, url: String(url) }, '*');
+    });
+  };
+  /*
+   * Sur le web, une redirection de connexion recharge la page : l'app relit alors sa session au démarrage.
+   * Quand la route de rappel a consommé les paramètres, l'app est donc remontée depuis son écran initial.
+   */
+  function restartOnceConsumed() {
+    var attempts = 0;
+    var timer = setInterval(function () {
+      attempts += 1;
+      var consumed = !window.location.hash && !window.location.search;
+      if (!consumed && attempts < 40) return;
+      clearInterval(timer);
+      if (!consumed || !globalThis.__previewRestart) return;
+      setTimeout(function () {
+        globalThis.__previewRouterReplace(null);
+        globalThis.__previewRestart();
+      }, 700);
+    }, 250);
+  }
+  globalThis.__previewIsAuthorize = isAuthorize;
+  globalThis.__previewNavigate = function (url) {
+    if (!isAuthorize(url)) { window.location.assign(url); return; }
+    var target = new URL(String(url)).searchParams.get('redirect_to') || '/';
+    globalThis.__previewOAuth(url).then(function (result) {
+      if (!result) return;
+      window.history.replaceState(null, '', window.location.pathname + result.search + result.hash);
+      if (globalThis.__previewRouterReplace) {
+        var path = '/' + target.replace(/^https?:[/][/][^/]*/, '').replace(/^[a-z][a-z0-9+.-]*:[/]*/i, '').replace(/[?#].*$/, '').replace(/^[/]+/, '');
+        globalThis.__previewRouterReplace(path);
+        restartOnceConsumed();
+      } else {
+        window.location.reload();
+      }
+    });
+  };
+})();
+`;
+
 const GLOBALS_SHIM = `globalThis.__DEV__ = false;
 if (typeof window !== 'undefined') window.__DEV__ = false;
 globalThis.global = globalThis;
@@ -4272,7 +4839,9 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   // Le shell de navigation d'Expo Router dépend du mock expo-router : il est fourni dès que le projet l'utilise.
   const usedVirtual = VIRTUAL_MODULES.filter(
     (virtualModule) =>
-      (isExpoRouter && virtualModule.pattern === 'expo-router') || usesModule(rawFiles, virtualModule.pattern),
+      (isExpoRouter && virtualModule.pattern === 'expo-router') ||
+      (isExpo && virtualModule.pattern === 'react-native-safe-area-context') ||
+      usesModule(rawFiles, virtualModule.pattern),
   );
   const hasTailwind = Boolean(detected.tailwindcss);
   const hasTs = Object.keys(rawFiles).some((path) => /\.tsx?$/.test(path));
@@ -4410,7 +4979,7 @@ function buildProject(inputFiles, label, baseWarnings = [], envVars = {}, routeO
   }
 
   // Globales React Native : importées en premier (les import ESM sont hissés, une instruction inline arriverait trop tard).
-  sandpackFiles['/__globals.js'] = { code: GLOBALS_SHIM };
+  sandpackFiles['/__globals.js'] = { code: GLOBALS_SHIM + OAUTH_SHIM };
   const globalsImport = "import './__globals.js';\n";
 
   // Variables d'environnement : fichier .env virtuel + shim process.env importé juste après les globales.
@@ -4483,8 +5052,13 @@ function withProviders(node) {
   return PREVIEW_PROVIDERS.reduceRight((child, entry) => React.createElement(entry.Component, entry.props, child), node);
 }
 
-${isExpo ? EXPO_ROOT_STYLE_CODE : ''}${/* StrictMode rejoue les effets, ce qu'Expo ne fait pas : une redirection de démarrage serait perdue. */ ''}createRoot(document.getElementById('root')).render(
-  <${isExpo ? 'React.Fragment' : 'React.StrictMode'}>
+${isExpo ? EXPO_ROOT_STYLE_CODE : ''}${/* StrictMode rejoue les effets, ce qu'Expo ne fait pas : une redirection de démarrage serait perdue. */ ''}function PreviewRoot() {
+  const [run, setRun] = React.useState(0);
+  React.useEffect(() => {
+    globalThis.__previewRestart = () => setRun((value) => value + 1);
+  }, []);
+  return (
+    <React.Fragment key={run}>
     <PreviewErrorBoundary>
       ${
         screenSetup.runRootLayout
@@ -4492,6 +5066,13 @@ ${isExpo ? EXPO_ROOT_STYLE_CODE : ''}${/* StrictMode rejoue les effets, ce qu'Ex
           : `{withProviders(${screenSetup.element})}`
       }
     </PreviewErrorBoundary>
+    </React.Fragment>
+  );
+}
+
+createRoot(document.getElementById('root')).render(
+  <${isExpo ? 'React.Fragment' : 'React.StrictMode'}>
+    <PreviewRoot />
   </${isExpo ? 'React.Fragment' : 'React.StrictMode'}>
 );
 `,
@@ -4511,6 +5092,7 @@ ${isExpo ? EXPO_ROOT_STYLE_CODE : ''}${/* StrictMode rejoue les effets, ce qu'Ex
     routes: isExpoRouter ? listRoutes(rawFiles) : [],
     activeRoute: runRootLayout ? '' : entryPath,
     hasRootLayout,
+    isNative: isExpo,
     name: pkg.name || label,
     label,
     kind,
@@ -4555,11 +5137,50 @@ function useFitScale(width, height) {
   return [ref, scale];
 }
 
-function DeviceFrame({ device, children }) {
+/** Couleur de barre d'état demandée par l'app (expo-status-bar) : clair sur fond sombre, sinon foncé. */
+function useStatusBarLight() {
+  const [light, setLight] = useState(false);
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (!event.data || event.data.type !== 'preview-studio:status-bar') return;
+      if (![...document.querySelectorAll('iframe')].some((frame) => frame.contentWindow === event.source)) return;
+      setLight(event.data.style === 'light');
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+  return light;
+}
+
+function StatusBarContent() {
+  return (
+    <>
+      <span>9:41</span>
+      <span className="flex items-center gap-[5px]" style={{ height: 20 }}>
+        <svg width="17" height="11" viewBox="0 0 17 11" fill="currentColor">
+          <rect x="0" y="7" width="3" height="4" rx="0.8" />
+          <rect x="4.6" y="5" width="3" height="6" rx="0.8" />
+          <rect x="9.2" y="2.5" width="3" height="8.5" rx="0.8" />
+          <rect x="13.8" y="0" width="3" height="11" rx="0.8" />
+        </svg>
+        <svg width="16" height="11" viewBox="0 0 16 11" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+          <path d="M1 3.8a10 10 0 0 1 14 0M3.6 6.5a6.3 6.3 0 0 1 8.8 0" />
+          <circle cx="8" cy="9.4" r="0.7" fill="currentColor" />
+        </svg>
+        <span className="inline-block h-[11px] w-[22px] rounded-[3px] border border-current p-[1.5px]">
+          <span className="block h-full w-full rounded-[1px] bg-current" />
+        </span>
+      </span>
+    </>
+  );
+}
+
+function DeviceFrame({ device, native, children }) {
   const size = DEVICE_SIZES[device] ?? DEVICE_SIZES.mobile;
   const frameWidth = size.width + FRAME_PADDING * 2;
   const frameHeight = size.height + FRAME_PADDING * 2;
   const [fitRef, scale] = useFitScale(frameWidth, frameHeight);
+  const lightBar = useStatusBarLight();
 
   if (device === 'desktop') {
     return (
@@ -4583,29 +5204,41 @@ function DeviceFrame({ device, children }) {
       }}
     >
       {!isTablet && (
-        <div className="absolute left-1/2 top-5 z-10 h-7 w-28 -translate-x-1/2 rounded-full bg-black" aria-hidden="true" />
+        <div aria-hidden="true">
+          <div className="absolute -left-[3px] top-[130px] h-8 w-[3px] rounded-l bg-zinc-700" />
+          <div className="absolute -left-[3px] top-[190px] h-16 w-[3px] rounded-l bg-zinc-700" />
+          <div className="absolute -left-[3px] top-[268px] h-16 w-[3px] rounded-l bg-zinc-700" />
+          <div className="absolute -right-[3px] top-[215px] h-24 w-[3px] rounded-r bg-zinc-700" />
+        </div>
+      )}
+      {!isTablet && (
+        <div className="pointer-events-none absolute left-1/2 top-5 z-10 h-7 w-28 -translate-x-1/2 rounded-full bg-black" aria-hidden="true" />
       )}
       <div
         className={`relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white ${
           isTablet ? 'rounded-[20px]' : 'rounded-[40px]'
         }`}
       >
+        {/* App native : plein écran, barres superposées. Site web : zones réservées comme dans un navigateur. */}
         <div
-          className="flex shrink-0 items-start justify-between px-7 pt-[13px] font-semibold text-black"
-          style={{ height: isTablet ? 24 : 47, fontSize: 15, lineHeight: '20px' }}
+          className={`flex shrink-0 items-start justify-between px-7 font-semibold ${
+            native ? `pointer-events-none absolute inset-x-0 top-0 z-10 ${lightBar ? 'text-white' : 'text-black'}` : 'text-black'
+          }`}
+          style={{ height: isTablet ? 24 : 47, paddingTop: isTablet ? 2 : 13, fontSize: 15, lineHeight: '20px' }}
           aria-hidden="true"
         >
-          <span>9:41</span>
-          <span className="flex items-center" style={{ height: 20 }}>
-            <span className="inline-block h-[10px] w-[16px] rounded-[2px] border border-black/70 p-[1.5px]">
-              <span className="block h-full w-full rounded-[1px] bg-black" />
-            </span>
-          </span>
+          <StatusBarContent />
         </div>
         <div className="relative min-h-0 flex-1 overflow-hidden">{children}</div>
-        {!isTablet && (
-          <div className="flex shrink-0 items-end justify-center bg-white" style={{ height: 34 }} aria-hidden="true">
-            <div className="mb-[8px] h-[5px] w-[134px] rounded-full bg-black" />
+        {(native || !isTablet) && (
+          <div
+            className={`flex shrink-0 items-end justify-center ${
+              native ? 'pointer-events-none absolute inset-x-0 bottom-0 z-10' : 'bg-white'
+            }`}
+            style={{ height: isTablet ? 20 : 34 }}
+            aria-hidden="true"
+          >
+            <div className={`mb-[8px] h-[5px] w-[134px] rounded-full ${native && lightBar ? 'bg-white' : 'bg-black'}`} />
           </div>
         )}
       </div>
@@ -4614,7 +5247,7 @@ function DeviceFrame({ device, children }) {
   );
 }
 
-function Workspace({ view, device, sidebarOpen, consoleOpen, onToggleConsole }) {
+function Workspace({ view, device, native, sidebarOpen, consoleOpen, onToggleConsole }) {
   return (
     <div className="flex min-h-0 flex-1">
       {sidebarOpen && (
@@ -4634,7 +5267,7 @@ function Workspace({ view, device, sidebarOpen, consoleOpen, onToggleConsole }) 
             <SandpackCodeEditor showTabs showLineNumbers style={{ height: '100%' }} />
           ) : (
             <div className="flex h-full w-full items-center justify-center overflow-auto bg-zinc-900 p-6">
-              <DeviceFrame device={device}>
+              <DeviceFrame device={device} native={native}>
                 <SandpackPreview
                   showOpenInCodeSandbox={false}
                   showRefreshButton={false}
@@ -4862,6 +5495,93 @@ function EnvModal({ initialText, onClose, onSave }) {
  * Application
  * ========================================================================== */
 
+const AUTH_CALLBACK_PAGE = '/connexion-apercu.html';
+const AUTH_CHANNEL = 'preview-studio-auth';
+
+/** Adresse de connexion Supabase ouverte par le studio, ou null si la demande n'est pas légitime. */
+function buildAuthUrl(rawUrl, envVars) {
+  try {
+    const url = new URL(rawUrl);
+    const declared = Object.values(envVars).some((value) => {
+      try {
+        return new URL(value).host === url.host;
+      } catch {
+        return false;
+      }
+    });
+    if (url.protocol !== 'https:' || url.pathname !== '/auth/v1/authorize') return null;
+    if (!declared && !url.hostname.endsWith('.supabase.co')) return null;
+    url.searchParams.set('redirect_to', window.location.origin + AUTH_CALLBACK_PAGE);
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Connexion OAuth demandée par l'aperçu : fenêtre dédiée, puis renvoi du résultat à l'iframe d'origine. */
+function usePreviewAuth(envVars) {
+  const [pending, setPending] = useState(null);
+  const pendingRef = useRef(null);
+
+  const finish = useCallback((result) => {
+    const request = pendingRef.current;
+    if (!request) return;
+    pendingRef.current = null;
+    setPending(null);
+    request.source.postMessage({ type: 'preview-studio:auth-result', id: request.id, ...result }, request.origin);
+  }, []);
+
+  const openWindow = useCallback(() => {
+    if (pendingRef.current) window.open(pendingRef.current.url, 'preview-studio-connexion', 'width=480,height=720');
+  }, []);
+
+  useEffect(() => {
+    const onMessage = (event) => {
+      const data = event.data;
+      if (!data || data.type !== 'preview-studio:auth') return;
+      const fromPreview = [...document.querySelectorAll('iframe')].some((frame) => frame.contentWindow === event.source);
+      if (!fromPreview) return;
+      const url = buildAuthUrl(String(data.url), envVars);
+      if (!url) {
+        event.source.postMessage({ type: 'preview-studio:auth-result', id: data.id, cancelled: true }, event.origin);
+        return;
+      }
+      finish({ cancelled: true });
+      pendingRef.current = { id: data.id, url, source: event.source, origin: event.origin };
+      setPending({ url });
+      openWindow();
+    };
+    window.addEventListener('message', onMessage);
+    const channel = new BroadcastChannel(AUTH_CHANNEL);
+    channel.onmessage = (event) => finish({ search: String(event.data?.search ?? ''), hash: String(event.data?.hash ?? '') });
+    return () => {
+      window.removeEventListener('message', onMessage);
+      channel.close();
+    };
+  }, [envVars, finish, openWindow]);
+
+  return { pending, openWindow, cancel: () => finish({ cancelled: true }) };
+}
+
+function AuthBanner({ auth }) {
+  if (!auth.pending) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-3 border-b border-violet-400/30 bg-violet-500/15 px-4 py-2 text-xs text-violet-100">
+      <span className="min-w-0 flex-1">
+        Connexion en cours dans une autre fenêtre. Si elle ne revient pas ici, ajoutez cette adresse dans Supabase
+        (Authentication, URL Configuration, Redirect URLs) :{' '}
+        <code className="select-all break-all text-white">{window.location.origin + AUTH_CALLBACK_PAGE}</code>
+      </span>
+      <button type="button" onClick={auth.openWindow} className="rounded-md bg-violet-500 px-3 py-1.5 font-medium text-white hover:bg-violet-400">
+        Ouvrir la fenêtre
+      </button>
+      <button type="button" onClick={auth.cancel} className="rounded-md border border-white/20 px-3 py-1.5 hover:bg-white/10">
+        Annuler
+      </button>
+    </div>
+  );
+}
+
 function StudioApp() {
   const [project, setProject] = useState(null);
   const [envText, setEnvText] = useState(loadStoredEnv);
@@ -5024,6 +5744,7 @@ function StudioApp() {
     () => Object.fromEntries(Object.entries(parsedEnv).filter(([key]) => !blockedServiceKeys.includes(key))),
     [parsedEnv, blockedServiceKeys],
   );
+  const previewAuth = usePreviewAuth(envVars);
   const envCount = Object.keys(envVars).length;
 
   // Recompile le projet brut à chaque changement de variables : une erreur inattendue reste contenue, sans écran blanc.
@@ -5043,6 +5764,15 @@ function StudioApp() {
     }
   }, [project, envVars, routeOverride]);
   const compiled = compileResult.compiled;
+  // Objets stables : une nouvelle référence ferait recompiler Sandpack et redémarrer l'app à chaque clic dans le studio.
+  const sandpackSetup = useMemo(
+    () => (compiled ? { dependencies: compiled.dependencies, entry: compiled.entry } : undefined),
+    [compiled],
+  );
+  const sandpackOptions = useMemo(
+    () => ({ externalResources: compiled?.externalResources ?? [], recompileMode: 'delayed', recompileDelay: 500 }),
+    [compiled],
+  );
   const compileError = compileResult.error;
 
   const handleSaveEnv = (text) => {
@@ -5312,6 +6042,7 @@ function StudioApp() {
         </div>
       )}
 
+      <AuthBanner auth={previewAuth} />
       <main className="relative flex min-h-0 flex-1 flex-col">
         {compiled ? (
           <SandpackProvider
@@ -5319,14 +6050,11 @@ function StudioApp() {
             theme="dark"
             template={compiled.template}
             files={compiled.sandpackFiles}
-            customSetup={{ dependencies: compiled.dependencies, entry: compiled.entry }}
-            options={{
-              externalResources: compiled.externalResources,
-              recompileMode: 'delayed',
-              recompileDelay: 500,
-            }}
+            customSetup={sandpackSetup}
+            options={sandpackOptions}
           >
             <Workspace
+              native={compiled.isNative}
               view={view}
               device={device}
               sidebarOpen={sidebarOpen}
