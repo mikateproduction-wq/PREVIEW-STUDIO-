@@ -10,23 +10,30 @@ function arreter(message) {
   process.exit(1);
 }
 
+/** Valeur d'une variable, nettoyée des guillemets, espaces et retours à la ligne ajoutés par un copier-coller. */
+function lire(nom) {
+  const alias = [`EXPO_PUBLIC_${nom}`, `VITE_${nom}`, `NEXT_PUBLIC_${nom}`, nom];
+  const trouve = alias.find((variable) => (process.env[variable] ?? '').trim());
+  if (!trouve) arreter(`la variable EXPO_PUBLIC_${nom} est absente. Ajoutez-la pour l'environnement Production, puis redéployez.`);
+  return process.env[trouve].replace(/\s+/g, '').replace(new RegExp(`^(?:${alias.join('|')})=`), '').replace(/^["']|["']$/g, '');
+}
+
 function lireUrl() {
-  const valeur = (process.env.EXPO_PUBLIC_SUPABASE_URL ?? '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
-  if (!valeur) arreter('la variable EXPO_PUBLIC_SUPABASE_URL est absente.');
+  const valeur = lire('SUPABASE_URL');
   let url;
   try {
-    url = new URL(valeur);
+    url = new URL(/^https?:/.test(valeur) ? valeur : `https://${valeur}`);
   } catch {
-    arreter("EXPO_PUBLIC_SUPABASE_URL n'est pas une adresse valide.");
+    arreter("EXPO_PUBLIC_SUPABASE_URL n'est pas une adresse valide. Forme attendue : https://xxxx.supabase.co.");
   }
-  if (url.protocol !== 'https:' || url.origin !== valeur) arreter('EXPO_PUBLIC_SUPABASE_URL doit avoir la forme https://xxxx.supabase.co.');
-  return valeur;
+  if (url.protocol !== 'https:' || !url.hostname.includes('.')) arreter('EXPO_PUBLIC_SUPABASE_URL doit avoir la forme https://xxxx.supabase.co.');
+  if (/(^|\.)supabase\.com$/.test(url.hostname)) arreter("EXPO_PUBLIC_SUPABASE_URL contient l'adresse du tableau de bord. Copiez « Project URL », de la forme https://xxxx.supabase.co.");
+  return url.origin;
 }
 
 /** Cette clé est envoyée au navigateur : seule une clé publique est acceptée. */
 function lireCle() {
-  const valeur = (process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '').trim().replace(/^["']|["']$/g, '');
-  if (!valeur) arreter('la variable EXPO_PUBLIC_SUPABASE_ANON_KEY est absente.');
+  const valeur = lire('SUPABASE_ANON_KEY');
   if (/^sb_publishable_[\w-]+$/.test(valeur)) return valeur;
   let role = null;
   try {
