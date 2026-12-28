@@ -2869,11 +2869,17 @@ class PreviewVideoPlayer {
     if (this.playing) this.startElement();
   }
   startElement() {
+    var self = this;
     var element = this.element;
     var result = element.play();
     if (result && result.catch) {
       result.catch(function () {
+        if (self.element !== element || !self.playing) return;
+        /* Lecture sonore bloquée par le navigateur : muette d'abord, le son revient au premier toucher. */
         element.muted = true;
+        window.addEventListener('pointerdown', function () {
+          if (self.element === element && !self.muted) element.muted = false;
+        }, { once: true, capture: true });
         var retry = element.play();
         if (retry && retry.catch) retry.catch(function () {});
       });
