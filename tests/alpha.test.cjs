@@ -134,6 +134,9 @@ async function main() {
     if (shots) await page.screenshot({ path: path.join(shots, 'alpha-3.png') });
     await page.evaluate(() => localStorage.setItem('@fitness_theme', 'dark'));
     await page.reload();
+    await page.getByRole('button', { name: 'ENTER' }).click();
+    await page.waitForFunction(() => document.getElementById('film').currentTime > 0.5, null, { timeout: 30000 });
+    await page.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
     await app.getByText('Test').first().waitFor({ timeout: 40000 });
     await app.getByRole('tab').first().click({ timeout: 40000 }); // attend la fin de l'ouverture de LUZZY
     await page.waitForTimeout(1500);
@@ -166,8 +169,12 @@ async function main() {
     check((await mobile.locator('body').innerText()).trim() === '', 'mobile : aucun cadre ni barre');
     if (shots) await mobile.screenshot({ path: path.join(shots, 'alpha-4.png') });
     await mobile.reload();
-    await mobile.locator('iframe').first().waitFor();
-    check(!(await mobile.locator('#intro').isVisible()), 'intro : pas rejouée au rechargement');
+    await mobile.getByRole('button', { name: 'ENTER' }).tap();
+    await mobile.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
+    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile\.mp4$/.test(v.currentSrc) && !v.muted; }), 'rechargement : le film se rejoue avec le son');
+    await mobile.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
+    await mobile.waitForFunction(() => { const v = document.getElementById('film'); return /mikate-son/.test(v.currentSrc) && v.currentTime > 3 && !v.paused && !v.muted; }, null, { timeout: 40000 });
+    check(true, 'rechargement : son de la vidéo MIKATÉ joué');
     await phone.close();
   } catch (error) {
     check(false, 'parcours interrompu', error.message.split('\n')[0]);
