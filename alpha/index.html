@@ -24,6 +24,21 @@
       .mobile #telephone { inset: 0; width: auto; height: 100vh; height: 100dvh; padding: 0; border-radius: 0; box-shadow: none; transform: none !important; }
       .mobile #ecran { width: 100%; height: 100%; border-radius: 0; }
       .mobile .decor { display: none !important; }
+      /* Film d'ouverture. */
+      [hidden] { display: none !important; }
+      #intro { position: fixed; inset: 0; z-index: 10; background: #000; color: #fff; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; transition: opacity 0.7s ease; }
+      #intro.fin { opacity: 0; pointer-events: none; }
+      #film { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #060606; }
+      #seuil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 30px; padding: 24px; text-align: center; background: radial-gradient(circle at 50% 42%, #1b1b1e 0, #000 62%); }
+      #seuil svg { width: min(46vw, 210px); height: auto; animation: souffle 4s ease-in-out infinite; }
+      #entrer { min-width: 200px; padding: 17px 34px; border: 1px solid #fff; border-radius: 999px; background: #fff; color: #000; font: 700 15px/1 system-ui, sans-serif; letter-spacing: 0.32em; text-indent: 0.32em; cursor: pointer; transition: background 0.2s, color 0.2s; }
+      #entrer:hover { background: transparent; color: #fff; }
+      #seuil p { margin: 0; color: #a1a1aa; font-size: 13px; letter-spacing: 0.06em; }
+      #passer { position: absolute; right: calc(20px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); min-height: 44px; padding: 0 20px; border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 999px; background: rgba(0, 0, 0, 0.55); color: #fff; font: 500 14px/1 system-ui, sans-serif; cursor: pointer; }
+      #passer:hover { border-color: #fff; }
+      #entrer:focus-visible, #passer:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+      @keyframes souffle { 50% { opacity: 0.62; } }
+      @media (prefers-reduced-motion: reduce) { #seuil svg { animation: none; } #intro { transition: none; } }
     </style>
   </head>
   <body>
@@ -45,6 +60,19 @@
         <div id="accueil" class="decor" aria-hidden="true"></div>
       </div>
     </main>
+    <section id="intro" lang="en" aria-label="LUZZY intro" hidden>
+      <video id="film" playsinline preload="metadata" aria-label="LUZZY. Update yourself."></video>
+      <div id="seuil">
+        <svg viewBox="205 318 845 618" role="img" aria-label="LUZZY">
+          <defs><linearGradient id="metal" x1="0.3" y1="0" x2="0.5" y2="1"><stop offset="0" stop-color="#fff" /><stop offset="0.55" stop-color="#969696" /><stop offset="1" stop-color="#303030" /></linearGradient></defs>
+          <path fill="url(#metal)" stroke="#fff" stroke-width="3" d="M570 327 412 394 214 866 525 794 633 707 390 752Z" />
+          <path fill="url(#metal)" stroke="#fff" stroke-width="3" d="M608 508H1040L636 826H990L830 925H388L833 570 530 571Z" />
+        </svg>
+        <button id="entrer" type="button">ENTER</button>
+        <p>50 seconds. Sound on.</p>
+      </div>
+      <button id="passer" type="button">Skip intro</button>
+    </section>
     <script>
       (function () {
         var telephone = document.getElementById('telephone');
@@ -60,6 +88,7 @@
         window.addEventListener('resize', ajuster);
 
         // Retour de Google (/auth-callback) ou lien vers un écran : transmis à l'app, puis retiré de l'adresse.
+        var retourConnexion = window.location.pathname === '/auth-callback' || window.location.hash !== '';
         var chemin = window.location.pathname === '/auth-callback' ? '/' : window.location.pathname.replace(/^\/app(?=\/|$)/, '').replace(/^\/*/, '/');
         var cible = '/app' + chemin + window.location.search + window.location.hash;
         window.history.replaceState(null, '', '/');
@@ -69,12 +98,70 @@
           telephone.classList.toggle('sombre', event.data.style !== 'light');
         });
 
-        var app = document.createElement('iframe');
-        app.name = mobile ? 'mobile' : 'cadre-telephone';
-        app.title = 'LUZZY AI';
-        app.allow = 'autoplay; camera; microphone; geolocation; fullscreen; clipboard-write';
-        app.src = cible;
-        ecran.insertBefore(app, ecran.firstChild);
+        function ouvrirApp() {
+          if (document.querySelector('iframe[title="LUZZY AI"]')) return;
+          var app = document.createElement('iframe');
+          app.name = mobile ? 'mobile' : 'cadre-telephone';
+          app.title = 'LUZZY AI';
+          app.allow = 'autoplay; camera; microphone; geolocation; fullscreen; clipboard-write';
+          app.src = cible;
+          ecran.insertBefore(app, ecran.firstChild);
+        }
+
+        // Film d'ouverture : une fois par visite, jamais au retour de Google ni sur un lien vers un écran.
+        function filmVu() {
+          try { return window.sessionStorage.getItem('luzzy:intro') === 'vue'; } catch (erreur) { return false; }
+        }
+        if (retourConnexion || chemin !== '/' || filmVu()) {
+          ouvrirApp();
+          return;
+        }
+
+        var intro = document.getElementById('intro');
+        var film = document.getElementById('film');
+        var seuil = document.getElementById('seuil');
+        var passer = document.getElementById('passer');
+        var termine = false;
+
+        function terminer() {
+          if (termine) return;
+          termine = true;
+          try { window.sessionStorage.setItem('luzzy:intro', 'vue'); } catch (erreur) { /* stockage bloqué : le film repassera */ }
+          window.removeEventListener('keydown', clavier);
+          film.pause();
+          ouvrirApp();
+          intro.classList.add('fin');
+          setTimeout(function () {
+            film.removeAttribute('src');
+            film.load();
+            intro.remove();
+          }, 750);
+        }
+        function clavier(event) {
+          if (event.key === 'Escape') terminer();
+        }
+        /** Pendant le film, le code de l'app est mis en cache : elle s'ouvre plus vite ensuite. */
+        function preparerApp() {
+          fetch('/app/index.html').then(function (reponse) { return reponse.text(); }).then(function (page) {
+            new DOMParser().parseFromString(page, 'text/html').querySelectorAll('script[src]').forEach(function (script) {
+              fetch(script.getAttribute('src')).catch(function () {});
+            });
+          }).catch(function () {});
+        }
+
+        film.src = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile.mp4' : '/intro/luzzy-intro.mp4';
+        film.addEventListener('ended', terminer);
+        film.addEventListener('error', function () { if (seuil.hidden) terminer(); });
+        film.addEventListener('playing', preparerApp, { once: true });
+        document.getElementById('entrer').addEventListener('click', function () {
+          if (film.error) return terminer();
+          seuil.hidden = true;
+          passer.focus({ preventScroll: true });
+          film.play().catch(terminer);
+        });
+        passer.addEventListener('click', terminer);
+        window.addEventListener('keydown', clavier);
+        intro.hidden = false;
       })();
     </script>
   </body>

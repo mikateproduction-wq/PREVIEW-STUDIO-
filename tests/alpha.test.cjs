@@ -75,6 +75,16 @@ async function main() {
     page.on('pageerror', (error) => errors.push(error.message));
     const app = page.frameLocator('iframe[title="LUZZY AI"]');
     await page.goto(ORIGIN);
+    await page.getByRole('button', { name: 'ENTER' }).waitFor();
+    check((await page.locator('iframe').count()) === 0, "intro : l'app attend la fin du film");
+    if (shots) await page.screenshot({ path: path.join(shots, 'intro-1.png') });
+    await page.getByRole('button', { name: 'ENTER' }).click();
+    await page.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
+    const film = await page.evaluate(() => { const v = document.getElementById('film'); return { src: v.currentSrc, w: v.videoWidth, h: v.videoHeight, d: v.duration, son: !v.muted && v.volume === 1 }; });
+    check(/luzzy-intro\.mp4$/.test(film.src) && film.w === 1920 && film.h === 1080 && film.d <= 60 && film.son, 'intro ordinateur : film horizontal lu avec le son', JSON.stringify(film));
+    if (shots) await page.screenshot({ path: path.join(shots, 'intro-2.png') });
+    await page.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
+    await page.locator('#intro').waitFor({ state: 'detached' });
     await app.getByText(/Google/).first().waitFor({ timeout: 60000 });
     check(true, 'ordinateur : écran de connexion affiché');
     const visible = (await page.locator('body').innerText()).replace(/\s+/g, ' ').trim();
@@ -105,11 +115,20 @@ async function main() {
     await mockSupabase(phone, []);
     const mobile = await phone.newPage();
     await mobile.goto(ORIGIN);
+    await mobile.getByRole('button', { name: 'ENTER' }).tap();
+    await mobile.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
+    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile\.mp4$/.test(v.currentSrc) && v.videoHeight > v.videoWidth; }), 'intro mobile : film vertical');
+    if (shots) await mobile.screenshot({ path: path.join(shots, 'intro-3.png') });
+    await mobile.getByRole('button', { name: 'Skip intro' }).tap();
+    await mobile.locator('#intro').waitFor({ state: 'detached' });
     await mobile.frameLocator('iframe[title="LUZZY AI"]').getByText(/Google/).first().waitFor({ timeout: 60000 });
     const box = await mobile.locator('iframe').first().boundingBox();
     check(box.x === 0 && box.y === 0 && box.width === 393 && box.height === 800, 'mobile : plein écran', JSON.stringify(box));
     check((await mobile.locator('body').innerText()).trim() === '', 'mobile : aucun cadre ni barre');
     if (shots) await mobile.screenshot({ path: path.join(shots, 'alpha-4.png') });
+    await mobile.reload();
+    await mobile.locator('iframe').first().waitFor();
+    check(!(await mobile.locator('#intro').isVisible()), 'intro : pas rejouée au rechargement');
     await phone.close();
   } catch (error) {
     check(false, 'parcours interrompu', error.message.split('\n')[0]);
