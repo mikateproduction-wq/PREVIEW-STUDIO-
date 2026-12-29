@@ -77,6 +77,7 @@ async function main() {
     await page.goto(ORIGIN);
     await page.getByRole('button', { name: 'ENTER' }).waitFor();
     check((await page.locator('iframe').count()) === 0, "intro : l'app attend la fin du film");
+    check((await page.locator('#intro').innerText()).trim() === 'ENTER' && !(await page.locator('#passer').isVisible()), "intro : seulement le logo et le bouton ENTER à l'entrée");
     if (shots) await page.screenshot({ path: path.join(shots, 'intro-1.png') });
     await page.getByRole('button', { name: 'ENTER' }).click();
     await page.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
