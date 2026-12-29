@@ -108,6 +108,20 @@ async function main() {
     check(hint, 'exercice : animation 3D prête');
     await page.waitForTimeout(1500);
     if (shots) await page.screenshot({ path: path.join(shots, 'alpha-3.png') });
+    await page.evaluate(() => localStorage.setItem('@fitness_theme', 'dark'));
+    await page.reload();
+    await app.getByText('Test').first().waitFor({ timeout: 40000 });
+    await app.getByRole('tab').first().click({ timeout: 40000 }); // attend la fin de l'ouverture de LUZZY
+    await page.waitForTimeout(1500);
+    const luminosite = await app.getByRole('tab').first().evaluate((onglet) => {
+      for (let element = onglet; element; element = element.parentElement) {
+        const [r, v, b, alpha = 1] = (getComputedStyle(element).backgroundColor.match(/[\d.]+/g) || []).map(Number);
+        if (alpha > 0.5 && r !== undefined) return (r + v + b) / 3;
+      }
+      return 255;
+    });
+    check(luminosite < 60, 'thème sombre appliqué et conservé', String(luminosite));
+    if (shots) await page.screenshot({ path: path.join(shots, 'alpha-sombre.png') });
     check(errors.length === 0, 'aucune erreur de page', errors.slice(0, 3).join(' | '));
     await context.close();
 
