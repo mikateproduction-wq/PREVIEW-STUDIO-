@@ -33,9 +33,7 @@
       #seuil svg { width: min(46vw, 210px); height: auto; animation: souffle 4s ease-in-out infinite; }
       #entrer { min-width: 200px; padding: 17px 34px; border: 1px solid #fff; border-radius: 999px; background: #fff; color: #000; font: 700 15px/1 system-ui, sans-serif; letter-spacing: 0.32em; text-indent: 0.32em; cursor: pointer; transition: background 0.2s, color 0.2s; }
       #entrer:hover { background: transparent; color: #fff; }
-      #passer { position: absolute; right: calc(20px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); min-height: 44px; padding: 0 20px; border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 999px; background: rgba(0, 0, 0, 0.55); color: #fff; font: 500 14px/1 system-ui, sans-serif; cursor: pointer; }
-      #passer:hover { border-color: #fff; }
-      #entrer:focus-visible, #passer:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+      #entrer:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
       @keyframes souffle { 50% { opacity: 0.62; } }
       @media (prefers-reduced-motion: reduce) { #seuil svg { animation: none; } #intro { transition: none; } }
     </style>
@@ -69,7 +67,6 @@
         </svg>
         <button id="entrer" type="button">ENTER</button>
       </div>
-      <button id="passer" type="button" hidden>Skip intro</button>
     </section>
     <script>
       (function () {
@@ -118,14 +115,15 @@
         var intro = document.getElementById('intro');
         var film = document.getElementById('film');
         var seuil = document.getElementById('seuil');
-        var passer = document.getElementById('passer');
         var termine = false;
+        var garde = null;
 
         function terminer() {
           if (termine) return;
           termine = true;
           try { window.sessionStorage.setItem('luzzy:intro', 'vue'); } catch (erreur) { /* stockage bloqué : le film repassera */ }
           window.removeEventListener('keydown', clavier);
+          clearInterval(garde);
           film.pause();
           ouvrirApp();
           intro.classList.add('fin');
@@ -154,11 +152,17 @@
         document.getElementById('entrer').addEventListener('click', function () {
           if (film.error) return terminer();
           seuil.hidden = true;
-          passer.hidden = false;
-          passer.focus({ preventScroll: true });
           film.play().catch(terminer);
+          // Réseau trop lent : si l'image n'avance plus pendant 12 s, l'app s'ouvre quand même.
+          var position = 0;
+          var arret = Date.now();
+          garde = setInterval(function () {
+            if (document.hidden || film.currentTime !== position) {
+              position = film.currentTime;
+              arret = Date.now();
+            } else if (Date.now() - arret > 12000) terminer();
+          }, 1000);
         });
-        passer.addEventListener('click', terminer);
         window.addEventListener('keydown', clavier);
         intro.hidden = false;
       })();

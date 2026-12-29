@@ -77,7 +77,7 @@ async function main() {
     await page.goto(ORIGIN);
     await page.getByRole('button', { name: 'ENTER' }).waitFor();
     check((await page.locator('iframe').count()) === 0, "intro : l'app attend la fin du film");
-    check((await page.locator('#intro').innerText()).trim() === 'ENTER' && !(await page.locator('#passer').isVisible()), "intro : seulement le logo et le bouton ENTER à l'entrée");
+    check((await page.locator('#intro').innerText()).trim() === 'ENTER', "intro : seulement le logo et le bouton ENTER à l'entrée");
     if (shots) await page.screenshot({ path: path.join(shots, 'intro-1.png') });
     await page.getByRole('button', { name: 'ENTER' }).click();
     await page.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
@@ -134,7 +134,8 @@ async function main() {
     await mobile.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
     check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile\.mp4$/.test(v.currentSrc) && v.videoHeight > v.videoWidth; }), 'intro mobile : film vertical');
     if (shots) await mobile.screenshot({ path: path.join(shots, 'intro-3.png') });
-    await mobile.getByRole('button', { name: 'Skip intro' }).tap();
+    check((await mobile.locator('#intro button:visible').count()) === 0, 'intro : aucun bouton pendant le film');
+    await mobile.evaluate(() => document.getElementById('film').pause()); // simule un réseau bloqué
     await mobile.locator('#intro').waitFor({ state: 'detached' });
     await mobile.frameLocator('iframe[title="LUZZY AI"]').getByText(/Google/).first().waitFor({ timeout: 60000 });
     const box = await mobile.locator('iframe').first().boundingBox();
