@@ -75,15 +75,24 @@ try {
   adapter('app/_layout.tsx', [
     ['useState<AppPhase>("intro")', `useState<AppPhase>(() => (${RETOUR_CONNEXION} ? "loading" : "intro"))`],
   ]);
-  // Son bloqué par le navigateur avant tout geste : l'intro démarre en muet, le son revient au premier toucher.
+  // Le navigateur n'autorise le son que sur un élément lancé par un geste. Après le bouton ENTER, la page
+  // d'accueil possède cet élément : elle joue le son de la vidéo, calé sur l'image. Sans geste (rechargement),
+  // la vidéo démarre en muet et le son revient au premier appui.
   adapter('components/IntroVideoOverlay.tsx', [
     [
       'p.muted = false;',
-      `p.muted = !navigator.userActivation?.hasBeenActive;
-    if (p.muted) window.addEventListener('pointerdown', () => { p.muted = false; }, { once: true, capture: true });`,
+      `const sonAccueil = (window.parent as unknown as { luzzySon?: (instant: number) => void }).luzzySon;
+    p.muted = Boolean(sonAccueil) || !navigator.userActivation?.hasBeenActive;
+    if (p.muted && !sonAccueil) window.addEventListener('click', () => { p.muted = false; }, { once: true, capture: true });`,
+    ],
+    [
+      'if (currentTime > 0) reveal();',
+      `if (currentTime > 0) {
+          reveal();
+          (window.parent as unknown as { luzzySon?: (instant: number) => void }).luzzySon?.(currentTime);
+        }`,
     ],
   ]);
-
   // copyfile : les fichiers adaptés plus bas ne doivent pas être liés au cache de bun.
   lancer('bun', ['install', '--frozen-lockfile', '--production', '--ignore-scripts', '--backend=copyfile']);
 

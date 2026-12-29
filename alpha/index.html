@@ -116,6 +116,7 @@
         var film = document.getElementById('film');
         var seuil = document.getElementById('seuil');
         var termine = false;
+        var lance = false;
         var garde = null;
 
         function terminer() {
@@ -125,13 +126,30 @@
           window.removeEventListener('keydown', clavier);
           clearInterval(garde);
           film.pause();
+          preparerSon();
           ouvrirApp();
           intro.classList.add('fin');
           setTimeout(function () {
-            film.removeAttribute('src');
-            film.load();
             intro.remove();
           }, 750);
+        }
+        /**
+         * Son de la vidéo MIKATÉ, jouée ensuite par l'app. Le navigateur a autorisé le son sur cet élément au
+         * moment du bouton ENTER, pas dans le cadre de l'app : c'est donc lui qui joue le son, calé sur l'image.
+         */
+        function preparerSon() {
+          if (!lance) return;
+          film.hidden = true;
+          document.body.appendChild(film);
+          film.src = '/intro/mikate-son.m4a';
+          film.load();
+          var fini = false;
+          film.addEventListener('ended', function () { fini = true; });
+          window.luzzySon = function (instant) {
+            if (fini) return;
+            if (film.paused || Math.abs(film.currentTime - instant) > 0.25) film.currentTime = instant;
+            if (film.paused) film.play().catch(function () {});
+          };
         }
         function clavier(event) {
           if (event.key === 'Escape') terminer();
@@ -152,6 +170,7 @@
         document.getElementById('entrer').addEventListener('click', function () {
           if (film.error) return terminer();
           seuil.hidden = true;
+          lance = true;
           film.play().catch(terminer);
           // Réseau trop lent : si l'image n'avance plus pendant 12 s, l'app s'ouvre quand même.
           var position = 0;

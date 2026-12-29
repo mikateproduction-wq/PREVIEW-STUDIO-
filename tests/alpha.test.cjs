@@ -64,7 +64,10 @@ async function main() {
 
   const server = await serve();
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
-  const browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
+  const browser = await chromium.launch({
+    args: ['--autoplay-policy=document-user-activation-required'], // règle réelle des navigateurs pour le son
+    ...(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {}),
+  });
   const shots = process.env.ALPHA_CAPTURES;
   try {
     const calls = [];
@@ -86,6 +89,26 @@ async function main() {
     if (shots) await page.screenshot({ path: path.join(shots, 'intro-2.png') });
     await page.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
     await page.locator('#intro').waitFor({ state: 'detached' });
+    await page.waitForFunction(() => { const v = document.getElementById('film'); return /mikate-son/.test(v.currentSrc) && v.currentTime > 5; }, null, { timeout: 40000 });
+    const mikate = await page.evaluate(async () => {
+      const son = document.getElementById('film');
+      const image = document.querySelector('iframe').contentDocument.querySelector('video');
+      const piste = son.captureStream().getAudioTracks()[0];
+      const contexte = new AudioContext();
+      const mesure = contexte.createAnalyser();
+      contexte.createMediaStreamSource(new MediaStream([piste])).connect(mesure);
+      const ecart = Math.abs(son.currentTime - image.currentTime);
+      let niveau = 0;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((ok) => setTimeout(ok, 50));
+        const valeurs = new Float32Array(mesure.fftSize);
+        mesure.getFloatTimeDomainData(valeurs);
+        niveau = Math.max(niveau, ...valeurs.map(Math.abs));
+      }
+      return { ecart, niveau, joue: !son.paused, muet: son.muted, double: !image.muted, contexte: contexte.state };
+    });
+    check(mikate.joue && !mikate.muet && !mikate.double && mikate.ecart < 0.3 && mikate.niveau > 0.01, 'vidéo MIKATÉ : son joué et calé sur l\'image', JSON.stringify(mikate));
+    console.log('     ' + JSON.stringify(mikate));
     await app.getByText(/Google/).first().waitFor({ timeout: 60000 });
     check(true, 'ordinateur : écran de connexion affiché');
     const visible = (await page.locator('body').innerText()).replace(/\s+/g, ' ').trim();
