@@ -145,10 +145,16 @@
           film.src = '/intro/mikate-son.m4a';
           film.load();
           var fini = false;
+          var recalage = 0;
           film.addEventListener('ended', function () { fini = true; });
           window.luzzySon = function (instant) {
             if (fini) return;
-            if (film.paused || Math.abs(film.currentTime - instant) > 0.25) film.currentTime = instant;
+            // Chaque recalage s'entend comme un craquement : il reste rare et réservé aux vrais décalages.
+            var decalage = Math.abs(film.currentTime - instant);
+            if (!film.seeking && decalage > (film.paused ? 0.15 : 0.5) && Date.now() - recalage > 3000) {
+              recalage = Date.now();
+              film.currentTime = instant;
+            }
             if (film.paused) film.play().catch(function () {});
           };
         }
@@ -166,7 +172,7 @@
           }).catch(function () {});
         }
 
-        var source = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile-v2.mp4' : '/intro/luzzy-intro.mp4';
+        var source = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile-v2.mp4' : '/intro/luzzy-intro-v2.mp4';
         var secours = false;
         var position = 0;
         var arret = 0;
@@ -216,7 +222,11 @@
         film.addEventListener('playing', function () {
           if (!lance || termine) return;
           seuil.hidden = true;
-          preparerApp();
+        });
+        // Le code de l'app n'est téléchargé qu'une fois le film entièrement reçu, pour ne pas le ralentir.
+        film.addEventListener('timeupdate', function () {
+          var recu = film.buffered.length ? film.buffered.end(film.buffered.length - 1) : 0;
+          if (lance && !termine && film.duration && recu >= film.duration - 0.5) preparerApp();
         });
         document.getElementById('entrer').addEventListener('click', function (event) {
           event.stopPropagation();

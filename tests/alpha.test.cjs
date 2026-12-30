@@ -85,7 +85,7 @@ async function main() {
     await page.getByRole('button', { name: 'ENTER' }).click();
     await page.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
     const film = await page.evaluate(() => { const v = document.getElementById('film'); return { src: v.currentSrc, w: v.videoWidth, h: v.videoHeight, d: v.duration, son: !v.muted && v.volume === 1 }; });
-    check(/luzzy-intro\.mp4$/.test(film.src) && film.w === 1920 && film.h === 1080 && film.d <= 60 && film.son, 'intro ordinateur : film horizontal lu avec le son', JSON.stringify(film));
+    check(/luzzy-intro-v2\.mp4$/.test(film.src) && film.w === 1920 && film.h === 1080 && film.d <= 60 && film.son, 'intro ordinateur : film horizontal lu avec le son', JSON.stringify(film));
     if (shots) await page.screenshot({ path: path.join(shots, 'intro-2.png') });
     await page.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
     await page.locator('#intro').waitFor({ state: 'detached' });
@@ -107,7 +107,7 @@ async function main() {
       }
       return { ecart, niveau, joue: !son.paused, muet: son.muted, double: !image.muted, contexte: contexte.state };
     });
-    check(mikate.joue && !mikate.muet && !mikate.double && mikate.ecart < 0.3 && mikate.niveau > 0.01, 'vidéo MIKATÉ : son joué et calé sur l\'image', JSON.stringify(mikate));
+    check(mikate.joue && !mikate.muet && !mikate.double && mikate.ecart < 0.55 && mikate.niveau > 0.01, 'vidéo MIKATÉ : son joué et calé sur l\'image', JSON.stringify(mikate));
     console.log('     ' + JSON.stringify(mikate));
     await app.getByText(/Google/).first().waitFor({ timeout: 60000 });
     check(true, 'ordinateur : écran de connexion affiché');
