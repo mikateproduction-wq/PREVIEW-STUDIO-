@@ -34,6 +34,9 @@
       #entrer { min-width: 200px; padding: 17px 34px; border: 1px solid #fff; border-radius: 999px; background: #fff; color: #000; font: 700 15px/1 system-ui, sans-serif; letter-spacing: 0.32em; text-indent: 0.32em; cursor: pointer; transition: background 0.2s, color 0.2s; }
       #entrer:hover { background: transparent; color: #fff; }
       #entrer:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+      #seuil.charge #entrer { visibility: hidden; }
+      #seuil.charge::after { content: ''; position: absolute; left: 50%; bottom: 18%; width: 34px; height: 34px; margin-left: -17px; border: 2px solid rgba(255, 255, 255, 0.2); border-top-color: #fff; border-radius: 50%; animation: tour 0.9s linear infinite; }
+      @keyframes tour { to { transform: rotate(360deg); } }
       @keyframes souffle { 50% { opacity: 0.62; } }
       @media (prefers-reduced-motion: reduce) { #seuil svg { animation: none; } #intro { transition: none; } }
     </style>
@@ -58,7 +61,7 @@
       </div>
     </main>
     <section id="intro" lang="en" aria-label="LUZZY intro" hidden>
-      <video id="film" playsinline preload="metadata" aria-label="LUZZY. Update yourself."></video>
+      <video id="film" playsinline preload="auto" aria-label="LUZZY. Update yourself."></video>
       <div id="seuil">
         <svg viewBox="205 318 845 618" role="img" aria-label="LUZZY">
           <defs><linearGradient id="metal" x1="0.3" y1="0" x2="0.5" y2="1"><stop offset="0" stop-color="#fff" /><stop offset="0.55" stop-color="#969696" /><stop offset="1" stop-color="#303030" /></linearGradient></defs>
@@ -115,6 +118,7 @@
         var termine = false;
         var lance = false;
         var garde = null;
+        var appPreparee = false;
 
         function terminer() {
           if (termine) return;
@@ -137,6 +141,7 @@
           if (!lance) return;
           film.hidden = true;
           document.body.appendChild(film);
+          film.muted = false;
           film.src = '/intro/mikate-son.m4a';
           film.load();
           var fini = false;
@@ -152,6 +157,8 @@
         }
         /** Pendant le film, le code de l'app est mis en cache : elle s'ouvre plus vite ensuite. */
         function preparerApp() {
+          if (appPreparee) return;
+          appPreparee = true;
           fetch('/app/index.html').then(function (reponse) { return reponse.text(); }).then(function (page) {
             new DOMParser().parseFromString(page, 'text/html').querySelectorAll('script[src]').forEach(function (script) {
               fetch(script.getAttribute('src')).catch(function () {});
@@ -159,23 +166,71 @@
           }).catch(function () {});
         }
 
-        film.src = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile.mp4' : '/intro/luzzy-intro.mp4';
+        var source = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile-v2.mp4' : '/intro/luzzy-intro.mp4';
+        var secours = false;
+        var position = 0;
+        var arret = 0;
+
+        /** Lecture avec le son ; si le navigateur le refuse, le film démarre en muet et le son revient au premier appui. */
+        function lire() {
+          var fichier = film.getAttribute('src');
+          var essai = film.play();
+          if (!essai) return;
+          essai.catch(function (erreur) {
+            // Une même panne arrive aussi par l'événement « error » : elle n'est traitée qu'une fois.
+            if (termine || erreur.name === 'AbortError' || film.getAttribute('src') !== fichier) return;
+            if (erreur.name === 'NotAllowedError' && !film.muted) {
+              film.muted = true;
+              document.addEventListener('click', function () { film.muted = false; }, { once: true });
+              lire();
+            } else if (erreur.name === 'NotAllowedError') {
+              lance = false;
+              clearInterval(garde);
+              seuil.classList.remove('charge');
+            } else secourir();
+          });
+        }
+        /** Film bloqué : une version très légère est téléchargée en entier, puis lue. En dernier recours, l'app s'ouvre. */
+        function secourir() {
+          if (termine) return;
+          if (secours) return terminer();
+          secours = true;
+          arret = Date.now() + 25000;
+          film.removeAttribute('src');
+          film.load();
+          fetch('/intro/luzzy-intro-secours.mp4').then(function (reponse) {
+            if (!reponse.ok) throw new Error('film indisponible');
+            return reponse.blob();
+          }).then(function (fichier) {
+            if (termine) return;
+            film.src = URL.createObjectURL(new Blob([fichier], { type: 'video/mp4' }));
+            if (position > 1) film.currentTime = position;
+            arret = Date.now();
+            lire();
+          }).catch(terminer);
+        }
+
+        film.src = source;
         film.addEventListener('ended', terminer);
-        film.addEventListener('error', function () { if (seuil.hidden) terminer(); });
-        film.addEventListener('playing', preparerApp, { once: true });
-        document.getElementById('entrer').addEventListener('click', function () {
-          if (film.error) return terminer();
+        film.addEventListener('error', function () { if (lance && !termine && film.getAttribute('src')) secourir(); });
+        film.addEventListener('playing', function () {
+          if (!lance || termine) return;
           seuil.hidden = true;
+          preparerApp();
+        });
+        document.getElementById('entrer').addEventListener('click', function (event) {
+          event.stopPropagation();
+          if (lance) return;
           lance = true;
-          film.play().catch(terminer);
-          // Réseau trop lent : si l'image n'avance plus pendant 12 s, l'app s'ouvre quand même.
-          var position = 0;
-          var arret = Date.now();
+          seuil.classList.add('charge');
+          if (film.error) film.load();
+          arret = Date.now();
+          lire();
           garde = setInterval(function () {
-            if (document.hidden || film.currentTime !== position) {
-              position = film.currentTime;
-              arret = Date.now();
-            } else if (Date.now() - arret > 12000) terminer();
+            if (document.hidden || film.currentTime > position) {
+              position = Math.max(position, film.currentTime);
+              arret = Math.max(arret, Date.now());
+            } else if (Date.now() - arret > 12000) secourir();
           }, 1000);
         });
         window.addEventListener('keydown', clavier);

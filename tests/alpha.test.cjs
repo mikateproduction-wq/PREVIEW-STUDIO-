@@ -158,10 +158,10 @@ async function main() {
     await mobile.goto(ORIGIN);
     await mobile.getByRole('button', { name: 'ENTER' }).tap();
     await mobile.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
-    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile\.mp4$/.test(v.currentSrc) && v.videoHeight > v.videoWidth; }), 'intro mobile : film vertical');
+    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile-v2\.mp4$/.test(v.currentSrc) && v.videoHeight > v.videoWidth; }), 'intro mobile : film vertical');
     if (shots) await mobile.screenshot({ path: path.join(shots, 'intro-3.png') });
     check((await mobile.locator('#intro button:visible').count()) === 0, 'intro : aucun bouton pendant le film');
-    await mobile.evaluate(() => document.getElementById('film').pause()); // simule un réseau bloqué
+    await mobile.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
     await mobile.locator('#intro').waitFor({ state: 'detached' });
     await mobile.frameLocator('iframe[title="LUZZY AI"]').getByText(/Google/).first().waitFor({ timeout: 60000 });
     const box = await mobile.locator('iframe').first().boundingBox();
@@ -171,10 +171,32 @@ async function main() {
     await mobile.reload();
     await mobile.getByRole('button', { name: 'ENTER' }).tap();
     await mobile.waitForFunction(() => document.getElementById('film').currentTime > 1.5, null, { timeout: 30000 });
-    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile\.mp4$/.test(v.currentSrc) && !v.muted; }), 'rechargement : le film se rejoue avec le son');
+    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return /mobile-v2\.mp4$/.test(v.currentSrc) && !v.muted; }), 'rechargement : le film se rejoue avec le son');
     await mobile.evaluate(() => document.getElementById('film').dispatchEvent(new Event('ended')));
     await mobile.waitForFunction(() => { const v = document.getElementById('film'); return /mikate-son/.test(v.currentSrc) && v.currentTime > 3 && !v.paused && !v.muted; }, null, { timeout: 40000 });
     check(true, 'rechargement : son de la vidéo MIKATÉ joué');
+    // Fichier principal inaccessible : la version légère prend le relais.
+    await mobile.route('**/luzzy-intro-mobile-v2.mp4', (route) => route.abort());
+    await mobile.reload();
+    await mobile.getByRole('button', { name: 'ENTER' }).tap();
+    await mobile.waitForFunction(() => { const v = document.getElementById('film'); return v.currentSrc.startsWith('blob:') && v.currentTime > 1 && !v.muted; }, null, { timeout: 30000 });
+    check(!(await mobile.locator('#seuil').isVisible()), 'film bloqué : version légère lue avec le son');
+    // Son refusé par le navigateur : le film démarre quand même, le son revient au premier appui.
+    await mobile.unroute('**/luzzy-intro-mobile-v2.mp4');
+    await mobile.addInitScript(() => {
+      const lire = HTMLMediaElement.prototype.play;
+      let refus = true;
+      HTMLMediaElement.prototype.play = function () {
+        if (refus && !this.muted) { refus = false; return Promise.reject(new DOMException('refus', 'NotAllowedError')); }
+        return lire.call(this);
+      };
+    });
+    await mobile.reload();
+    await mobile.getByRole('button', { name: 'ENTER' }).tap();
+    await mobile.waitForFunction(() => document.getElementById('film').currentTime > 1 && document.getElementById('film').muted, null, { timeout: 30000 });
+    await mobile.touchscreen.tap(196, 400);
+    await mobile.waitForTimeout(400);
+    check(await mobile.evaluate(() => { const v = document.getElementById('film'); return !v.muted && !v.paused; }), 'son refusé : film lancé, son rétabli au premier appui');
     await phone.close();
   } catch (error) {
     check(false, 'parcours interrompu', error.message.split('\n')[0]);
