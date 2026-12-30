@@ -36,6 +36,7 @@
       #entrer:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
       #seuil.charge #entrer { visibility: hidden; }
       #seuil.charge::after { content: ''; position: absolute; left: 50%; bottom: 18%; width: 34px; height: 34px; margin-left: -17px; border: 2px solid rgba(255, 255, 255, 0.2); border-top-color: #fff; border-radius: 50%; animation: tour 0.9s linear infinite; }
+      #seuil.charge::before { content: attr(data-avance); position: absolute; left: 0; right: 0; bottom: calc(18% - 34px); color: #a1a1aa; font-size: 13px; }
       @keyframes tour { to { transform: rotate(360deg); } }
       @keyframes souffle { 50% { opacity: 0.62; } }
       @media (prefers-reduced-motion: reduce) { #seuil svg { animation: none; } #intro { transition: none; } }
@@ -61,7 +62,7 @@
       </div>
     </main>
     <section id="intro" lang="en" aria-label="LUZZY intro" hidden>
-      <video id="film" playsinline preload="auto" aria-label="LUZZY. Update yourself."></video>
+      <video id="film" playsinline preload="none" aria-label="LUZZY. Update yourself."></video>
       <div id="seuil">
         <svg viewBox="205 318 845 618" role="img" aria-label="LUZZY">
           <defs><linearGradient id="metal" x1="0.3" y1="0" x2="0.5" y2="1"><stop offset="0" stop-color="#fff" /><stop offset="0.55" stop-color="#969696" /><stop offset="1" stop-color="#303030" /></linearGradient></defs>
@@ -142,6 +143,7 @@
           film.hidden = true;
           document.body.appendChild(film);
           film.muted = false;
+          film.loop = false;
           film.src = '/intro/mikate-son.m4a';
           film.load();
           var fini = false;
@@ -172,77 +174,103 @@
           }).catch(function () {});
         }
 
-        var source = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile-v2.mp4' : '/intro/luzzy-intro-v2.mp4';
-        var secours = false;
+        var source = window.innerHeight > window.innerWidth ? '/intro/luzzy-intro-mobile-v3.mp4' : '/intro/luzzy-intro-v3.mp4';
+        var adresse = null;
+        var echec = false;
+        var pret = false;
         var position = 0;
         var arret = 0;
 
+        /** Télécharge le film en entier, dès l'écran du logo : la lecture ne dépend plus du réseau. */
+        function telecharger(essais) {
+          var controle = new AbortController();
+          var delai;
+          function attendre() {
+            clearTimeout(delai);
+            delai = setTimeout(function () { controle.abort(); }, 20000);
+          }
+          attendre();
+          fetch(source, { signal: controle.signal }).then(function (reponse) {
+            if (!reponse.ok) throw new Error('film indisponible');
+            if (!reponse.body || !reponse.body.getReader) return reponse.blob();
+            var total = Number(reponse.headers.get('content-length')) || 0;
+            var recu = 0;
+            var morceaux = [];
+            var lecteur = reponse.body.getReader();
+            return (function suite() {
+              return lecteur.read().then(function (partie) {
+                if (partie.done) return new Blob(morceaux, { type: 'video/mp4' });
+                attendre();
+                morceaux.push(partie.value);
+                recu += partie.value.length;
+                if (total) seuil.dataset.avance = Math.min(100, Math.floor(recu / total * 100)) + ' %';
+                return suite();
+              });
+            })();
+          }).then(function (fichier) {
+            clearTimeout(delai);
+            if (termine) return;
+            adresse = URL.createObjectURL(fichier);
+            if (lance) demarrer();
+          }).catch(function () {
+            clearTimeout(delai);
+            if (termine) return;
+            if (essais > 1) setTimeout(function () { telecharger(essais - 1); }, 800);
+            else if (lance) terminer();
+            else echec = true;
+          });
+        }
+
         /** Lecture avec le son ; si le navigateur le refuse, le film démarre en muet et le son revient au premier appui. */
         function lire() {
-          var fichier = film.getAttribute('src');
           var essai = film.play();
           if (!essai) return;
           essai.catch(function (erreur) {
-            // Une même panne arrive aussi par l'événement « error » : elle n'est traitée qu'une fois.
-            if (termine || erreur.name === 'AbortError' || film.getAttribute('src') !== fichier) return;
+            if (termine || erreur.name === 'AbortError') return;
             if (erreur.name === 'NotAllowedError' && !film.muted) {
               film.muted = true;
               document.addEventListener('click', function () { film.muted = false; }, { once: true });
               lire();
-            } else if (erreur.name === 'NotAllowedError') {
-              lance = false;
-              clearInterval(garde);
-              seuil.classList.remove('charge');
-            } else secourir();
+            } else terminer();
           });
         }
-        /** Film bloqué : une version très légère est téléchargée en entier, puis lue. En dernier recours, l'app s'ouvre. */
-        function secourir() {
-          if (termine) return;
-          if (secours) return terminer();
-          secours = true;
-          arret = Date.now() + 25000;
-          film.removeAttribute('src');
-          film.load();
-          fetch('/intro/luzzy-intro-secours.mp4').then(function (reponse) {
-            if (!reponse.ok) throw new Error('film indisponible');
-            return reponse.blob();
-          }).then(function (fichier) {
-            if (termine) return;
-            film.src = URL.createObjectURL(new Blob([fichier], { type: 'video/mp4' }));
-            if (position > 1) film.currentTime = position;
-            arret = Date.now();
-            lire();
-          }).catch(terminer);
-        }
-
-        film.src = source;
-        film.addEventListener('ended', terminer);
-        film.addEventListener('error', function () { if (lance && !termine && film.getAttribute('src')) secourir(); });
-        film.addEventListener('playing', function () {
-          if (!lance || termine) return;
-          seuil.hidden = true;
-        });
-        // Le code de l'app n'est téléchargé qu'une fois le film entièrement reçu, pour ne pas le ralentir.
-        film.addEventListener('timeupdate', function () {
-          var recu = film.buffered.length ? film.buffered.end(film.buffered.length - 1) : 0;
-          if (lance && !termine && film.duration && recu >= film.duration - 0.5) preparerApp();
-        });
-        document.getElementById('entrer').addEventListener('click', function (event) {
-          event.stopPropagation();
-          if (lance) return;
-          lance = true;
-          seuil.classList.add('charge');
-          if (film.error) film.load();
+        function demarrer() {
+          pret = true;
+          film.loop = false;
+          film.muted = false;
+          film.src = adresse;
           arret = Date.now();
           lire();
           garde = setInterval(function () {
             if (document.hidden || film.currentTime > position) {
               position = Math.max(position, film.currentTime);
-              arret = Math.max(arret, Date.now());
-            } else if (Date.now() - arret > 12000) secourir();
+              arret = Date.now();
+            } else if (Date.now() - arret > 12000) terminer();
           }, 1000);
+        }
+
+        film.addEventListener('ended', function () { if (pret) terminer(); });
+        film.addEventListener('error', function () { if (pret && !termine) terminer(); });
+        film.addEventListener('playing', function () {
+          if (!pret || termine) return;
+          seuil.hidden = true;
+          preparerApp();
         });
+        document.getElementById('entrer').addEventListener('click', function (event) {
+          event.stopPropagation();
+          if (lance) return;
+          lance = true;
+          if (adresse) return demarrer();
+          seuil.classList.add('charge');
+          // Le geste autorise le son sur cet élément : il est utilisé tout de suite, en muet, le temps du téléchargement.
+          film.muted = true;
+          film.loop = true;
+          film.src = '/intro/mikate-son.m4a';
+          var essai = film.play();
+          if (essai) essai.catch(function () {});
+          if (echec) telecharger(2);
+        });
+        telecharger(3);
         window.addEventListener('keydown', clavier);
         intro.hidden = false;
       })();
